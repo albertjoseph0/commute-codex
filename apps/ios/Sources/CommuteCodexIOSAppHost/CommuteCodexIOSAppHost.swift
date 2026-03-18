@@ -7,24 +7,27 @@ enum IOSAppHostOAuthConfiguration {
     static let callbackScheme = "commutecodex"
     static let backendBaseURLEnvironmentKey = "COMMUTE_CODEX_BACKEND_BASE_URL"
     static let backendAuthTokenEnvironmentKey = "COMMUTE_CODEX_BACKEND_AUTH_TOKEN"
+    static let userIdEnvironmentKey = "COMMUTE_CODEX_USER_ID"
+    static let youtubeQueryEnvironmentKey = "COMMUTE_CODEX_YOUTUBE_QUERY"
+    static let leftRemapAvailableEnvironmentKey = "COMMUTE_CODEX_LEFT_REMAP_AVAILABLE"
+    static let leftRemapReliableEnvironmentKey = "COMMUTE_CODEX_LEFT_REMAP_RELIABLE"
+    static let leftRemapCommuteModeEnvironmentKey = "COMMUTE_CODEX_LEFT_REMAP_COMMUTE_MODE"
     static let maestroOAuthMockEnvironmentKey = "COMMUTE_CODEX_MAESTRO_OAUTH_MOCK"
     static let defaultBackendBaseURL = "http://127.0.0.1:8787"
     static let defaultBackendAuthToken = "dev-local-auth-token"
+    static let defaultUserId = "ios-app-host-user"
+    static let defaultYouTubeQuery = "commute briefing"
 
     static func redirectURI(for provider: IOSOAuthProvider) -> String {
         "\(callbackScheme)://oauth/callback/\(provider.rawValue)"
     }
 
     @available(iOS 16.0, *)
-    static func makeSessionManager() -> IOSOAuthSessionManaging? {
+    static func makeBackendClient() -> IOSBackendClient? {
         let environment = ProcessInfo.processInfo.environment
-        if shouldUseMaestroOAuthMock(environment: environment) {
-            return IOSMaestroMockOAuthSessionManager()
-        }
-
-        let rawBaseURL = environment[backendBaseURLEnvironmentKey]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedBaseURL = ((rawBaseURL?.isEmpty == false) ? rawBaseURL : nil) ?? defaultBackendBaseURL
+        let resolvedBaseURL = normalizedEnvironmentValue(
+            environment[backendBaseURLEnvironmentKey]
+        ) ?? defaultBackendBaseURL
         guard
             let baseURL = URL(string: resolvedBaseURL),
             let baseScheme = baseURL.scheme,
@@ -33,24 +36,51 @@ enum IOSAppHostOAuthConfiguration {
             return nil
         }
 
-        let rawAuthToken = environment[backendAuthTokenEnvironmentKey]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedAuthToken = {
-            guard let rawAuthToken, !rawAuthToken.isEmpty else {
-                return defaultBackendAuthToken
-            }
-            return rawAuthToken
-        }()
+        let resolvedAuthToken = normalizedEnvironmentValue(
+            environment[backendAuthTokenEnvironmentKey]
+        ) ?? defaultBackendAuthToken
 
-        let backendClient = IOSBackendClient(
+        return IOSBackendClient(
             configuration: IOSBackendConfiguration(
                 baseURL: baseURL,
                 authToken: resolvedAuthToken
             )
         )
+    }
+
+    @available(iOS 16.0, *)
+    static func makeSessionManager(backendClient: IOSBackendClient?) -> IOSOAuthSessionManaging? {
+        let environment = ProcessInfo.processInfo.environment
+        if shouldUseMaestroOAuthMock(environment: environment) {
+            return IOSMaestroMockOAuthSessionManager()
+        }
+
+        guard let backendClient else {
+            return nil
+        }
+
         return IOSOAuthSessionManager(
             callbackScheme: callbackScheme,
             authURLProvider: backendClient
+        )
+    }
+
+    static func resolveCommuteUserId() -> String {
+        normalizedEnvironmentValue(ProcessInfo.processInfo.environment[userIdEnvironmentKey]) ?? defaultUserId
+    }
+
+    static func resolveYouTubeQuery() -> String {
+        normalizedEnvironmentValue(
+            ProcessInfo.processInfo.environment[youtubeQueryEnvironmentKey]
+        ) ?? defaultYouTubeQuery
+    }
+
+    static func resolveLeftControlRemapAvailability() -> LeftControlRemapAvailability {
+        let environment = ProcessInfo.processInfo.environment
+        return LeftControlRemapAvailability(
+            commuteModeEnabled: environment[leftRemapCommuteModeEnvironmentKey].map(parseBoolean) ?? true,
+            remapAvailable: environment[leftRemapAvailableEnvironmentKey].map(parseBoolean) ?? true,
+            remapReliable: environment[leftRemapReliableEnvironmentKey].map(parseBoolean) ?? true
         )
     }
 
@@ -85,6 +115,14 @@ enum IOSAppHostOAuthConfiguration {
             .lowercased()
         return normalizedValue == "1" || normalizedValue == "true" || normalizedValue == "yes"
     }
+
+    private static func normalizedEnvironmentValue(_ value: String?) -> String? {
+        guard let value else {
+            return nil
+        }
+        let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return normalized.isEmpty ? nil : normalized
+    }
 }
 
 @available(iOS 16.0, *)
@@ -102,8 +140,30 @@ private final class IOSMaestroMockOAuthSessionManager: IOSOAuthSessionManaging {
 @available(iOS 16.0, *)
 @main
 struct CommuteCodexIOSAppHost: App {
-    @StateObject private var model = IOSShellStateModel()
-    private let oauthSessionManager = IOSAppHostOAuthConfiguration.makeSessionManager()
+    @StateObject private var model: IOSShellStateModel
+    @State private var hasBoundVehicleControls = false
+    @State private var vehicleControls: IOSVehicleControls?
+
+    private let backendClient: IOSBackendClient?
+    private let oauthSessionManager: IOSOAuthSessionManaging?
+    private let commuteUserId: String
+    private let commuteYouTubeQuery: String
+
+    init() {
+        let ttsSynthesizer = IOSTTSSynthesizer()
+        _model = StateObject(
+            wrappedValue: IOSShellStateModel(
+                articleNarrationSpeaker: { text in
+                    ttsSynthesizer.speak(SpeechUtteranceRequest(text: text))
+                }
+            )
+        )
+        let backendClient = IOSAppHostOAuthConfiguration.makeBackendClient()
+        self.backendClient = backendClient
+        self.oauthSessionManager = IOSAppHostOAuthConfiguration.makeSessionManager(backendClient: backendClient)
+        self.commuteUserId = IOSAppHostOAuthConfiguration.resolveCommuteUserId()
+        self.commuteYouTubeQuery = IOSAppHostOAuthConfiguration.resolveYouTubeQuery()
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -122,8 +182,42 @@ struct CommuteCodexIOSAppHost: App {
                         provider,
                         sessionManager: oauthSessionManager
                     )
+                },
+                captureLinkWithBackend: { title, rawURL in
+                    guard let backendClient else {
+                        return model.captureLink(title: title, rawURL: rawURL)
+                    }
+                    return try await model.captureLinkUsingBackend(
+                        title: title,
+                        rawURL: rawURL,
+                        backendClient: backendClient
+                    )
+                },
+                startCommuteWithBackend: { commuteName in
+                    guard let backendClient else {
+                        return model.startCommute(named: commuteName)
+                    }
+                    return try await model.startCommuteUsingBackend(
+                        named: commuteName,
+                        userId: commuteUserId,
+                        youtubeQuery: commuteYouTubeQuery,
+                        backendClient: backendClient
+                    )
+                },
+                routePlaybackCommand: { command in
+                    guard let backendClient else {
+                        return false
+                    }
+                    return try await model.routePlaybackCommand(command, backendClient: backendClient)
+                },
+                playSomethingSpecific: { request in
+                    guard let backendClient else {
+                        return false
+                    }
+                    return try await model.playSomethingSpecific(query: request, backendClient: backendClient)
                 }
             )
+                .onAppear(perform: bindVehicleControlsIfNeeded)
                 .onOpenURL(perform: handleIncomingURL)
         }
     }
@@ -136,6 +230,60 @@ struct CommuteCodexIOSAppHost: App {
             return
         }
         _ = model.handleOAuthCallback(url: url, expectedScheme: scheme)
+    }
+
+    private func bindVehicleControlsIfNeeded() {
+        guard !hasBoundVehicleControls else {
+            return
+        }
+        guard let backendClient else {
+            hasBoundVehicleControls = true
+            return
+        }
+
+        hasBoundVehicleControls = true
+        let baseRemapAvailability = IOSAppHostOAuthConfiguration.resolveLeftControlRemapAvailability()
+        let controls = IOSVehicleControls(
+            handlers: VehicleControlHandlers(
+                onPlaybackIntent: { playbackIntent in
+                    Task { @MainActor in
+                        do {
+                            _ = try await model.routeVehiclePlaybackIntent(
+                                playbackIntent,
+                                backendClient: backendClient
+                            )
+                        } catch {
+                            return
+                        }
+                    }
+                },
+                onAlbertInvoke: { path in
+                    Task { @MainActor in
+                        model.recordAlbertInvoke(path: path)
+                        do {
+                            _ = try await model.sendRealtimeAudioInput(
+                                base64Audio: nil,
+                                transcript: "Albert invoked from vehicle controls (\(path.rawValue)).",
+                                backendClient: backendClient
+                            )
+                        } catch {
+                            return
+                        }
+                    }
+                }
+            ),
+            remapAvailabilityProvider: {
+                LeftControlRemapAvailability(
+                    commuteModeEnabled: baseRemapAvailability.commuteModeEnabled &&
+                        model.currentFlow == .nowPlaying,
+                    remapAvailable: baseRemapAvailability.remapAvailable,
+                    remapReliable: baseRemapAvailability.remapReliable
+                )
+            }
+        )
+
+        controls.bind(to: MPRemoteCommandCenterBinding())
+        vehicleControls = controls
     }
 }
 #else

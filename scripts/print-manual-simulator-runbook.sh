@@ -2,8 +2,8 @@
 set -euo pipefail
 
 cat <<'EOF'
-Commute Codex: manual iOS simulator OAuth runbook (macOS)
-==========================================================
+Commute Codex: manual iOS simulator + live device runbook (macOS)
+==================================================================
 
 [ ] 0) Optional: run the automated button-click loop first
     npm run check:maestro-loop
@@ -98,4 +98,14 @@ Commute Codex: manual iOS simulator OAuth runbook (macOS)
       - "Controls smoke check passed."
     If Spotify returns BLOCKED for missing refresh token or no active device,
     complete live Spotify auth/device activation, then rerun the strict checks.
+
+[ ] 6) Physical iPhone + Tesla fallback verification (promotion requirement)
+    - Install/run CommuteCodexIOSAppHost on iPhone 16 Pro (non-simulator build).
+    - Connect iPhone to Tesla media controls and verify:
+      * center command toggles play/pause
+      * right command triggers next/skip
+      * Albert invoke fallback works when left remap is unavailable
+    - Confirm in-app interrupt path remains usable while driving-safe fallback is active.
+    - After checklist completion, rerun promotion gate with acknowledgement:
+      LIVE_DEVICE_PROMOTION_CONFIRMED=true npm run check:live-device-promotion
 EOF

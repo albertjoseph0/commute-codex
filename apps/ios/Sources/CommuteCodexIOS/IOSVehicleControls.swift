@@ -111,8 +111,12 @@ public final class IOSVehicleControls {
         case .rightNextTrack, .rightSkipForward:
             return .playback(.skipNext)
         case .leftPreviousTrack, .leftSkipBackward:
-            if remapAvailabilityProvider().shouldRemapToAlbert {
+            let remapAvailability = remapAvailabilityProvider()
+            if remapAvailability.shouldRemapToAlbert {
                 return .invokeAlbert(path: .leftControlRemap)
+            }
+            if remapAvailability.requiresFallbackAlbertInvoke {
+                return .invokeAlbert(path: .fallbackInvoke)
             }
             return .playback(.skipPrevious)
         }

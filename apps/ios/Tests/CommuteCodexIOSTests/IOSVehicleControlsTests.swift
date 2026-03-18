@@ -70,7 +70,7 @@ final class IOSVehicleControlsTests: XCTestCase {
         XCTAssertFalse(controls.invokeAlbertFallbackIfNeeded())
     }
 
-    func testFallbackInvokePathWhenLeftRemapIsUnavailable() {
+    func testLeftControlFallsBackToAlbertWhenRemapIsUnavailableInCommuteMode() {
         var playbackIntents: [VehiclePlaybackIntent] = []
         var albertInvokePaths: [AlbertInvokePath] = []
         let controls = IOSVehicleControls(
@@ -90,9 +90,53 @@ final class IOSVehicleControlsTests: XCTestCase {
         _ = controls.handle(.leftPreviousTrack)
         _ = controls.handle(.leftSkipBackward)
 
+        XCTAssertTrue(playbackIntents.isEmpty)
+        XCTAssertEqual(albertInvokePaths, [.fallbackInvoke, .fallbackInvoke])
+        XCTAssertTrue(controls.requiresFallbackAlbertInvoke)
+    }
+
+    func testLeftControlRemainsSkipPreviousWhenCommuteModeIsDisabled() {
+        var playbackIntents: [VehiclePlaybackIntent] = []
+        var albertInvokePaths: [AlbertInvokePath] = []
+        let controls = IOSVehicleControls(
+            handlers: VehicleControlHandlers(
+                onPlaybackIntent: { playbackIntents.append($0) },
+                onAlbertInvoke: { albertInvokePaths.append($0) }
+            ),
+            remapAvailabilityProvider: {
+                LeftControlRemapAvailability(
+                    commuteModeEnabled: false,
+                    remapAvailable: true,
+                    remapReliable: true
+                )
+            }
+        )
+
+        _ = controls.handle(.leftPreviousTrack)
+        _ = controls.handle(.leftSkipBackward)
+
         XCTAssertEqual(playbackIntents, [.skipPrevious, .skipPrevious])
         XCTAssertTrue(albertInvokePaths.isEmpty)
-        XCTAssertTrue(controls.requiresFallbackAlbertInvoke)
+        XCTAssertFalse(controls.requiresFallbackAlbertInvoke)
+        XCTAssertFalse(controls.invokeAlbertFallbackIfNeeded())
+    }
+
+    func testInvokeAlbertFallbackIfNeededDispatchesFallbackPath() {
+        var albertInvokePaths: [AlbertInvokePath] = []
+        let controls = IOSVehicleControls(
+            handlers: VehicleControlHandlers(
+                onPlaybackIntent: { _ in },
+                onAlbertInvoke: { albertInvokePaths.append($0) }
+            ),
+            remapAvailabilityProvider: {
+                LeftControlRemapAvailability(
+                    commuteModeEnabled: true,
+                    remapAvailable: false,
+                    remapReliable: false
+                )
+            }
+        )
+
         XCTAssertTrue(controls.invokeAlbertFallbackIfNeeded())
         XCTAssertEqual(albertInvokePaths, [.fallbackInvoke])
     }

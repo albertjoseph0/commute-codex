@@ -1,6 +1,9 @@
 import {
   type ArticleExtractionResult,
+  type CurationArticleNarrationItem,
+  RoutedIntentResponseSchema,
   type SpotifyPlaybackAction,
+  type RoutedIntentResponse,
   type VoiceArticleIntent,
   type VoiceIntent,
   type VoiceMediaIntent,
@@ -9,7 +12,13 @@ import {
 } from '@commute/contracts';
 import { extractArticleContent } from './article';
 import { createRealtimeClientSecret } from './azure-realtime';
-import { executeSpotifyPlaybackAction } from './spotify';
+import { curationService } from './curation';
+import {
+  executeSpotifyPlaybackAction,
+  executeSpotifyTargetedPlayback,
+  type SpotifyTargetedPlaybackRequest,
+  type SpotifyTargetedPlaybackResult
+} from './spotify';
 import { fetchYouTubeContent } from './youtube';
 import { logEvent, toErrorDetails, toPrivacySafeId } from '../observability';
 
@@ -25,19 +34,20 @@ export class IntentRouterCapabilityError extends Error {
   }
 }
 
-export type RoutedIntentResponse = {
-  intentId: string;
-  handledAt: string;
-  route: 'playback' | 'article-narration' | 'search' | 'qa';
-  action: string;
-  adapter: string;
-  payload: unknown;
-};
+export type { RoutedIntentResponse } from '@commute/contracts';
 
 type IntentRouterDependencies = {
   now: () => Date;
   executePlaybackAction: (action: SpotifyPlaybackAction) => ReturnType<typeof executeSpotifyPlaybackAction>;
+  executeTargetedSpotifyPlayback: (
+    request: SpotifyTargetedPlaybackRequest
+  ) => Promise<SpotifyTargetedPlaybackResult>;
   extractArticle: (request: { url: string }) => Promise<ArticleExtractionResult>;
+  resolveSavedArticleNarration: (request: {
+    articleId?: string;
+    articleUrl?: string;
+    query?: string;
+  }) => Promise<CurationArticleNarrationItem | undefined> | CurationArticleNarrationItem | undefined;
   fetchYouTubeResults: typeof fetchYouTubeContent;
   createQaSession: typeof createRealtimeClientSecret;
 };
@@ -45,7 +55,9 @@ type IntentRouterDependencies = {
 const defaultDependencies: IntentRouterDependencies = {
   now: () => new Date(),
   executePlaybackAction: (action) => executeSpotifyPlaybackAction(action),
+  executeTargetedSpotifyPlayback: (request) => executeSpotifyTargetedPlayback(request),
   extractArticle: (request) => extractArticleContent(request),
+  resolveSavedArticleNarration: (request) => curationService.resolveSavedArticleNarration(request),
   fetchYouTubeResults: (query) => fetchYouTubeContent(query),
   createQaSession: (request) => createRealtimeClientSecret(request)
 };
@@ -55,6 +67,343 @@ const playbackActionMap: Partial<Record<VoiceMediaIntent['action'], SpotifyPlayb
   resume: 'play',
   pause: 'pause',
   skip_next: 'next'
+};
+
+type PlaybackTargetProvider = 'spotify' | 'youtube';
+
+type TargetedPlaybackRequest = {
+  provider: PlaybackTargetProvider;
+  targetContentId?: string;
+  query?: string;
+};
+
+const genericPlaybackQueries = new Set([
+  'music',
+  'playback',
+  'something',
+  'something specific',
+  'on',
+  'from',
+  'in',
+  'via',
+  'spotify',
+  'youtube',
+  'resume',
+  'resume playback',
+  'play',
+  'it',
+  'this',
+  'that'
+]);
+
+const normalizeOptionalText = (value: string | undefined): string | undefined => {
+  const normalized = value?.trim();
+  return normalized && normalized.length > 0 ? normalized : undefined;
+};
+
+const normalizePlaybackProvider = (value: string | undefined): PlaybackTargetProvider | undefined => {
+  const normalized = value?.trim().toLowerCase();
+  if (!normalized) {
+    return undefined;
+  }
+
+  if (normalized.includes('spotify')) {
+    return 'spotify';
+  }
+
+  if (normalized.includes('youtube') || normalized === 'yt') {
+    return 'youtube';
+  }
+
+  return undefined;
+};
+
+const isSpotifyReference = (value: string): boolean => {
+  const normalized = value.toLowerCase();
+  return normalized.startsWith('spotify:') || normalized.includes('open.spotify.com') || normalized.includes('play.spotify.com');
+};
+
+const isYouTubeReference = (value: string): boolean => {
+  const normalized = value.toLowerCase();
+  return normalized.startsWith('youtube:') || normalized.includes('youtube.com') || normalized.includes('youtu.be');
+};
+
+const inferProviderFromTargetContentId = (targetContentId: string | undefined): PlaybackTargetProvider | undefined => {
+  if (!targetContentId) {
+    return undefined;
+  }
+
+  if (isSpotifyReference(targetContentId)) {
+    return 'spotify';
+  }
+
+  if (isYouTubeReference(targetContentId)) {
+    return 'youtube';
+  }
+
+  return undefined;
+};
+
+const inferProviderFromUtterance = (utterance: string): PlaybackTargetProvider | undefined => {
+  const normalized = utterance.toLowerCase();
+  if (normalized.includes('youtube') || normalized.includes('youtu.be')) {
+    return 'youtube';
+  }
+
+  if (normalized.includes('spotify') || normalized.includes('open.spotify.com')) {
+    return 'spotify';
+  }
+
+  return undefined;
+};
+
+const normalizePlaybackQuery = (value: string): string | undefined => {
+  const normalized = value.replace(/\s+/gu, ' ').replace(/^['"`“”]+|['"`“”]+$/gu, '').trim();
+  if (normalized.length === 0) {
+    return undefined;
+  }
+
+  return genericPlaybackQueries.has(normalized.toLowerCase()) ? undefined : normalized;
+};
+
+const extractQueryFromTargetContentId = (targetContentId: string | undefined): string | undefined => {
+  const normalized = normalizeOptionalText(targetContentId);
+  if (!normalized) {
+    return undefined;
+  }
+
+  const prefixedMatch = /^query:(.+)$/iu.exec(normalized);
+  if (prefixedMatch?.[1]) {
+    return normalizePlaybackQuery(prefixedMatch[1]);
+  }
+
+  if (
+    normalized.includes(' ') &&
+    !normalized.includes('://') &&
+    !isSpotifyReference(normalized) &&
+    !isYouTubeReference(normalized)
+  ) {
+    return normalizePlaybackQuery(normalized);
+  }
+
+  return undefined;
+};
+
+const extractQueryFromUtterance = (utterance: string): string | undefined => {
+  let normalized = utterance.trim().replace(/\s+/gu, ' ');
+  if (normalized.length === 0) {
+    return undefined;
+  }
+
+  normalized = normalized.replace(/^(?:please\s+)?(?:can you\s+)?(?:play|resume|start)\s+/iu, '');
+  normalized = normalized.replace(/^(?:on|from|in|via)\s+(?:spotify|youtube)\b/iu, '');
+  normalized = normalized.replace(/\s+(?:on|from|in|via)\s+(?:spotify|youtube)\b/iu, '');
+  normalized = normalized.replace(/\b(?:spotify|youtube)\b/giu, '');
+  normalized = normalized.replace(/^(?:on|from|in|via)\s+/iu, '');
+  normalized = normalized.replace(/\bplease\b/giu, '');
+
+  return normalizePlaybackQuery(normalized);
+};
+
+const normalizeArticleLookupQuery = (value: string | undefined): string | undefined => {
+  const normalized = value
+    ?.replace(/\s+/gu, ' ')
+    .replace(/^['"`“”]+|['"`“”]+$/gu, '')
+    .trim();
+  return normalized && normalized.length > 0 ? normalized : undefined;
+};
+
+const extractArticleLookupQueryFromUtterance = (utterance: string): string | undefined => {
+  let normalized = utterance.trim().replace(/\s+/gu, ' ');
+  if (normalized.length === 0) {
+    return undefined;
+  }
+
+  normalized = normalized.replace(
+    /^(?:please\s+)?(?:can you\s+)?(?:i(?:\s+would|'d)?\s+like\s+to|i\s+want\s+to)\s+/iu,
+    ''
+  );
+  normalized = normalized.replace(/^(?:listen\s+to|read|summarize|open)\s+/iu, '');
+  normalized = normalized.replace(/\b(?:saved|bookmarked?|queued|queue|for later|later)\b/giu, ' ');
+  normalized = normalized.replace(/\b(?:my|the)\b/giu, ' ');
+  normalized = normalized.replace(/\barticles?\b/giu, ' ');
+  normalized = normalized.replace(/\s+/gu, ' ');
+
+  return normalizeArticleLookupQuery(normalized);
+};
+
+const resolveTargetedPlaybackRequest = (intent: VoiceMediaIntent): TargetedPlaybackRequest | null => {
+  if (intent.action !== 'play' && intent.action !== 'resume') {
+    return null;
+  }
+
+  const targetContentId = normalizeOptionalText(intent.targetContentId);
+  const queryFromTargetContentId = extractQueryFromTargetContentId(targetContentId);
+  const queryFromUtterance = extractQueryFromUtterance(intent.utterance);
+  const query = normalizeOptionalText(queryFromTargetContentId ?? queryFromUtterance);
+  const explicitProvider = normalizePlaybackProvider(intent.targetProvider);
+  const providerFromTargetContentId = inferProviderFromTargetContentId(targetContentId);
+  const providerFromUtterance = inferProviderFromUtterance(intent.utterance);
+  const provider = explicitProvider ?? providerFromTargetContentId ?? providerFromUtterance;
+
+  if (!targetContentId && !query) {
+    return null;
+  }
+
+  if (provider === 'spotify' || provider === 'youtube') {
+    return {
+      provider,
+      targetContentId,
+      query
+    };
+  }
+
+  if (query) {
+    return {
+      provider: 'spotify',
+      targetContentId,
+      query
+    };
+  }
+
+  if (providerFromTargetContentId) {
+    return {
+      provider: providerFromTargetContentId,
+      targetContentId,
+      query
+    };
+  }
+
+  return null;
+};
+
+const toYouTubeWatchUrl = (externalId: string): string =>
+  `https://www.youtube.com/watch?v=${encodeURIComponent(externalId)}`;
+
+const extractYouTubeVideoIdFromUrl = (rawUrl: string): string | undefined => {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'youtu.be') {
+      return parsed.pathname.split('/').filter(Boolean)[0];
+    }
+
+    if (!host.endsWith('youtube.com')) {
+      return undefined;
+    }
+
+    if (parsed.pathname === '/watch') {
+      return parsed.searchParams.get('v') ?? undefined;
+    }
+
+    const pathSegments = parsed.pathname.split('/').filter(Boolean);
+    if (pathSegments[0] === 'shorts' && pathSegments[1]) {
+      return pathSegments[1];
+    }
+  } catch (_error) {
+    return undefined;
+  }
+
+  return undefined;
+};
+
+const resolveYouTubeDirectTarget = (targetContentId: string | undefined): Record<string, unknown> | undefined => {
+  const normalized = normalizeOptionalText(targetContentId);
+  if (!normalized) {
+    return undefined;
+  }
+
+  const prefixedId = /^youtube:([A-Za-z0-9_-]+)$/iu.exec(normalized)?.[1];
+  const extractedId = prefixedId ?? extractYouTubeVideoIdFromUrl(normalized);
+  if (extractedId) {
+    const watchUrl = toYouTubeWatchUrl(extractedId);
+    return {
+      id: `youtube:${extractedId}`,
+      provider: 'youtube',
+      kind: 'video',
+      externalId: extractedId,
+      canonicalUrl: watchUrl,
+      videoUrl: watchUrl
+    };
+  }
+
+  try {
+    const parsed = new URL(normalized);
+    const host = parsed.hostname.toLowerCase();
+    if (host.endsWith('youtube.com') || host === 'youtu.be') {
+      return {
+        provider: 'youtube',
+        kind: 'link',
+        canonicalUrl: normalized,
+        videoUrl: normalized
+      };
+    }
+  } catch (_error) {
+    return undefined;
+  }
+
+  return undefined;
+};
+
+const routeYouTubeTargetedPlaybackIntent = async (
+  intent: VoiceMediaIntent,
+  target: TargetedPlaybackRequest,
+  dependencies: IntentRouterDependencies
+): Promise<RoutedIntentResponse> => {
+  const directTarget = resolveYouTubeDirectTarget(target.targetContentId);
+  const normalizedQuery = normalizeOptionalText(target.query);
+  let resolvedTarget: Record<string, unknown> | undefined = directTarget;
+  if (!resolvedTarget && normalizedQuery) {
+    const youtubeSearchResult = await dependencies.fetchYouTubeResults({
+      q: normalizedQuery,
+      maxResults: 1
+    });
+    const firstItem = youtubeSearchResult.items[0];
+    if (!firstItem) {
+      throw new IntentRouterCapabilityError(
+        `No YouTube content was found for "${normalizedQuery}".`,
+        'youtube-target-not-found',
+        404
+      );
+    }
+
+    resolvedTarget = firstItem as unknown as Record<string, unknown>;
+  }
+
+  if (!resolvedTarget) {
+    throw new IntentRouterCapabilityError(
+      'YouTube targeted playback requires a query, YouTube URL, or YouTube content id.',
+      'youtube-target-required',
+      400
+    );
+  }
+
+  logEvent('intent.playback.youtube.handoff', {
+    intentRef: toPrivacySafeId(intent.intentId, 'intent'),
+    requestedAction: intent.action,
+    hasQuery: Boolean(normalizedQuery),
+    hasTargetContentId: Boolean(target.targetContentId)
+  });
+
+  return RoutedIntentResponseSchema.parse({
+    intentId: intent.intentId,
+    handledAt: dependencies.now().toISOString(),
+    route: 'playback',
+    action: intent.action,
+    adapter: 'youtube-playback-handoff',
+    payload: {
+      provider: 'youtube',
+      query: normalizedQuery,
+      targetContentId: target.targetContentId,
+      resolvedTarget,
+      handoff: {
+        required: true,
+        reason: 'youtube-direct-playback-not-supported',
+        message:
+          'Direct YouTube playback control is not available in this backend adapter. Use the resolved YouTube URL for client handoff playback.'
+      }
+    }
+  });
 };
 
 const toIntentAction = (intent: VoiceIntent): string => {
@@ -74,7 +423,9 @@ const toIntentAction = (intent: VoiceIntent): string => {
   }
 };
 
-const summarizeArticle = (article: ArticleExtractionResult): string => {
+type SummarizableArticle = Pick<ArticleExtractionResult, 'excerpt' | 'narration'>;
+
+const summarizeArticle = (article: SummarizableArticle): string => {
   if (article.excerpt) {
     return article.excerpt;
   }
@@ -105,13 +456,48 @@ const routePlaybackIntent = async (
     );
   }
 
+  const targetedRequest = resolveTargetedPlaybackRequest(intent);
+  if (targetedRequest?.provider === 'spotify') {
+    logEvent('intent.playback.targeted.dispatch', {
+      intentRef: toPrivacySafeId(intent.intentId, 'intent'),
+      requestedAction: intent.action,
+      targetProvider: targetedRequest.provider,
+      hasTargetContentId: Boolean(targetedRequest.targetContentId),
+      hasQuery: Boolean(targetedRequest.query)
+    });
+
+    const targetedResult = await dependencies.executeTargetedSpotifyPlayback({
+      targetContentId: targetedRequest.targetContentId,
+      query: targetedRequest.query,
+      utterance: intent.utterance
+    });
+
+    return RoutedIntentResponseSchema.parse({
+      intentId: intent.intentId,
+      handledAt: dependencies.now().toISOString(),
+      route: 'playback',
+      action: intent.action,
+      adapter: 'spotify-playback',
+      payload: {
+        spotifyAction: 'play',
+        mode: 'targeted',
+        target: targetedResult.target,
+        result: targetedResult.result
+      }
+    });
+  }
+
+  if (targetedRequest?.provider === 'youtube') {
+    return routeYouTubeTargetedPlaybackIntent(intent, targetedRequest, dependencies);
+  }
+
   logEvent('intent.playback.dispatch', {
     intentRef: toPrivacySafeId(intent.intentId, 'intent'),
     requestedAction: intent.action,
     spotifyAction: action
   });
   const playbackResult = await dependencies.executePlaybackAction(action);
-  return {
+  return RoutedIntentResponseSchema.parse({
     intentId: intent.intentId,
     handledAt: dependencies.now().toISOString(),
     route: 'playback',
@@ -121,7 +507,7 @@ const routePlaybackIntent = async (
       spotifyAction: action,
       result: playbackResult
     }
-  };
+  });
 };
 
 const routeArticleIntent = async (
@@ -135,26 +521,66 @@ const routeArticleIntent = async (
     );
   }
 
-  if (!intent.articleUrl) {
-    throw new IntentRouterCapabilityError(
-      `Article action "${intent.action}" requires articleUrl. Article ID lookups are not configured.`,
-      'article-url-required',
-      400
-    );
-  }
+  const normalizedArticleUrl = normalizeOptionalText(intent.articleUrl);
+  const normalizedArticleId = normalizeOptionalText(intent.articleId);
+  const articleLookupQuery = extractArticleLookupQueryFromUtterance(intent.utterance);
 
   logEvent('intent.article.dispatch', {
     intentRef: toPrivacySafeId(intent.intentId, 'intent'),
     action: intent.action,
-    hasArticleUrl: Boolean(intent.articleUrl)
+    hasArticleUrl: Boolean(normalizedArticleUrl),
+    hasArticleId: Boolean(normalizedArticleId),
+    hasLookupQuery: Boolean(articleLookupQuery)
   });
-  const article = await dependencies.extractArticle({ url: intent.articleUrl });
-  return {
+
+  let adapter: string;
+  let article: SummarizableArticle & {
+    curationItem: ArticleExtractionResult['curationItem'];
+  };
+
+  if (normalizedArticleUrl) {
+    const extractedArticle = await dependencies.extractArticle({ url: normalizedArticleUrl });
+    adapter = 'article-extraction';
+    article = {
+      curationItem: extractedArticle.curationItem,
+      narration: extractedArticle.narration,
+      excerpt: extractedArticle.excerpt
+    };
+  } else {
+    if (!normalizedArticleId && !articleLookupQuery) {
+      throw new IntentRouterCapabilityError(
+        `Article action "${intent.action}" requires articleUrl or a saved article reference in the utterance/articleId.`,
+        'saved-article-reference-required',
+        400
+      );
+    }
+
+    const savedArticle = await dependencies.resolveSavedArticleNarration({
+      articleId: normalizedArticleId,
+      articleUrl: normalizedArticleUrl,
+      query: articleLookupQuery
+    });
+    if (!savedArticle) {
+      throw new IntentRouterCapabilityError(
+        `No saved article matched "${articleLookupQuery ?? normalizedArticleId ?? 'request'}". Save that article first or provide articleUrl.`,
+        'saved-article-not-found',
+        404
+      );
+    }
+
+    adapter = 'saved-article-narration';
+    article = {
+      curationItem: savedArticle.curationItem,
+      narration: savedArticle.narration
+    };
+  }
+
+  return RoutedIntentResponseSchema.parse({
     intentId: intent.intentId,
     handledAt: dependencies.now().toISOString(),
     route: 'article-narration',
     action: intent.action,
-    adapter: 'article-extraction',
+    adapter,
     payload:
       intent.action === 'read'
         ? {
@@ -165,7 +591,7 @@ const routeArticleIntent = async (
             article: article.curationItem,
             summary: summarizeArticle(article)
           }
-  };
+  });
 };
 
 const routeSearchIntent = async (
@@ -208,7 +634,7 @@ const routeSearchIntent = async (
     maxResults
   });
 
-  return {
+  return RoutedIntentResponseSchema.parse({
     intentId: intent.intentId,
     handledAt: dependencies.now().toISOString(),
     route: 'search',
@@ -220,7 +646,7 @@ const routeSearchIntent = async (
       query: results.query,
       items: results.items
     }
-  };
+  });
 };
 
 const buildQaInstructions = (intent: VoiceQaIntent): string => {
@@ -255,7 +681,7 @@ const routeQaIntent = async (
     instructions: buildQaInstructions(intent)
   });
 
-  return {
+  return RoutedIntentResponseSchema.parse({
     intentId: intent.intentId,
     handledAt: dependencies.now().toISOString(),
     route: 'qa',
@@ -266,7 +692,7 @@ const routeQaIntent = async (
       responseStyle: intent.responseStyle,
       qaSession
     }
-  };
+  });
 };
 
 export type IntentRouter = {

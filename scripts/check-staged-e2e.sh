@@ -101,10 +101,12 @@ run_spotify_stage() {
 
 run_required_stage "foundation" npm run foundation-gate
 run_required_stage "realtime-smoke" npm run check:realtime-smoke
+run_required_stage "realtime-e2e" npm run check:realtime-e2e-gate
 run_required_stage "youtube-smoke" npm run check:youtube-smoke
 run_required_stage "article-tts-smoke" npm run check:article-tts-smoke
 run_required_stage "curation-smoke" npm run check:curation-smoke
 run_required_stage "controls-smoke" npm run check:controls-smoke
+run_required_stage "product-flow" npm run check:product-flow-smoke
 run_spotify_stage
 
 echo

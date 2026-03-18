@@ -4,6 +4,9 @@ import {
   ArticleExtractionRequestSchema,
   CommuteSessionTransitionRequestSchema,
   RealtimeClientSecretRequestSchema,
+  RealtimeRelayInterruptionRequestSchema,
+  RealtimeRelaySessionCreateRequestSchema,
+  RealtimeRelaySessionEventRequestSchema,
   SpotifyAuthCallbackQuerySchema,
   TodayQueueBuildRequestSchema,
   TodayQueueReadQuerySchema,
@@ -14,6 +17,10 @@ import {
   type CommuteSessionTransitionResponse,
   type HealthResponse,
   type RealtimeClientSecretResponse,
+  type RealtimeRelayInterruptionResponse,
+  type RealtimeRelaySessionCreateResponse,
+  type RealtimeRelaySessionEventResponse,
+  type RealtimeRelaySessionReadResponse,
   type SpotifyAuthCallbackResponse,
   type SpotifyAuthUrlResponse,
   type SpotifyClientCredentialsResponse,
@@ -31,8 +38,16 @@ import { ArticleRequestError, extractArticleContent } from './services/article';
 import {
   AzureRealtimeConfigurationError,
   AzureRealtimeRequestError,
-  createRealtimeClientSecret
+  createRealtimeClientSecret,
+  createRealtimeRelayAssistantOutput
 } from './services/azure-realtime';
+import {
+  RealtimeRelayConfigurationError,
+  RealtimeRelayOperationError,
+  RealtimeRelaySessionNotFoundError,
+  createRealtimeRelayService,
+  type RealtimeRelayService
+} from './services/realtime-relay';
 import {
   SpotifyAuthCallbackError,
   SpotifyAuthStateError,
@@ -383,6 +398,36 @@ const handleCurationRouteError = (error: unknown, res: Response, context: RouteE
 };
 
 const handleRealtimeRouteError = (error: unknown, res: Response, context: RouteErrorContext) => {
+  if (error instanceof RealtimeRelayConfigurationError) {
+    logRouteError(error, context, 'realtime-relay-configuration');
+    return res.status(503).json(
+      buildErrorPayload(context.requestId, {
+        error: error.message,
+        reason: 'realtime-relay-not-configured'
+      })
+    );
+  }
+
+  if (error instanceof RealtimeRelaySessionNotFoundError) {
+    logRouteError(error, context, 'realtime-relay-session-not-found');
+    return res.status(404).json(
+      buildErrorPayload(context.requestId, {
+        error: error.message,
+        reason: 'session-not-found'
+      })
+    );
+  }
+
+  if (error instanceof RealtimeRelayOperationError) {
+    logRouteError(error, context, 'realtime-relay-operation');
+    return res.status(error.statusCode).json(
+      buildErrorPayload(context.requestId, {
+        error: error.message,
+        reason: error.reason
+      })
+    );
+  }
+
   if (error instanceof AzureRealtimeConfigurationError) {
     logRouteError(error, context, 'realtime-configuration');
     return res.status(503).json(
@@ -417,7 +462,7 @@ const handleRealtimeRouteError = (error: unknown, res: Response, context: RouteE
   logRouteError(error, context, 'realtime-unexpected', 'error');
   return res.status(500).json(
     buildErrorPayload(context.requestId, {
-      error: 'Failed to create realtime client secret.'
+      error: 'Realtime request failed.'
     })
   );
 };
@@ -485,12 +530,40 @@ const handleIntentRouteError = (error: unknown, res: Response, context: RouteErr
 type CreateAppOptions = {
   curationService?: CurationService;
   intentRouter?: IntentRouter;
+  realtimeRelayService?: RealtimeRelayService;
 };
 
 export const createApp = (options: CreateAppOptions = {}) => {
   const app = express();
   const curation = options.curationService ?? curationService;
   const router = options.intentRouter ?? intentRouter;
+  const realtimeRelay =
+    options.realtimeRelayService ??
+    createRealtimeRelayService({
+      hooks: {
+        onResponseRequested: async ({ session, response }) => {
+          if (session.mode !== 'live') {
+            return undefined;
+          }
+
+          return createRealtimeRelayAssistantOutput({
+            session,
+            response
+          });
+        },
+        onToolCallRequested: async ({ toolCall }) => {
+          if (toolCall.name !== 'intent.route') {
+            throw new RealtimeRelayOperationError(
+              `Unsupported realtime relay tool call "${JSON.stringify(toolCall)}".`,
+              400,
+              'unsupported-tool-call'
+            );
+          }
+
+          return router.routeIntent(toolCall.arguments.intent);
+        }
+      }
+    });
   app.use(express.json());
 
   app.use((req, res, next) => {
@@ -714,6 +787,166 @@ export const createApp = (options: CreateAppOptions = {}) => {
     } catch (error) {
       return handleRealtimeRouteError(error, res, {
         route: '/realtime/client-secret',
+        requestId
+      });
+    }
+  });
+
+  app.post('/realtime/relay/sessions', async (req, res) => {
+    const requestId = getRequestId(res);
+    const requestParse = RealtimeRelaySessionCreateRequestSchema.safeParse(req.body ?? {});
+    if (!requestParse.success) {
+      logEvent(
+        'realtime.relay.session.create.validation-failed',
+        {
+          requestId,
+          issueCount: requestParse.error.issues.length
+        },
+        'warn'
+      );
+      return res.status(400).json(
+        buildErrorPayload(requestId, {
+          error: 'Invalid realtime relay session payload.',
+          issues: requestParse.error.issues
+        })
+      );
+    }
+
+    try {
+      const payload: RealtimeRelaySessionCreateResponse = await realtimeRelay.createSession(requestParse.data);
+      logEvent('realtime.relay.session.create.completed', {
+        requestId,
+        sessionId: payload.session.id,
+        mode: payload.session.mode
+      });
+      return res.status(201).json(payload);
+    } catch (error) {
+      return handleRealtimeRouteError(error, res, {
+        route: '/realtime/relay/sessions',
+        requestId
+      });
+    }
+  });
+
+  app.get('/realtime/relay/sessions/:sessionId', (req, res) => {
+    const requestId = getRequestId(res);
+    const sessionId = req.params.sessionId?.trim();
+    if (!sessionId) {
+      return res.status(400).json(
+        buildErrorPayload(requestId, {
+          error: 'Session id path parameter is required.',
+          reason: 'invalid-session-id'
+        })
+      );
+    }
+
+    try {
+      const payload: RealtimeRelaySessionReadResponse = realtimeRelay.readSession(sessionId);
+      logEvent('realtime.relay.session.read.completed', {
+        requestId,
+        sessionId: payload.session.id,
+        pendingResponseId: payload.session.pendingResponseId
+      });
+      return res.status(200).json(payload);
+    } catch (error) {
+      return handleRealtimeRouteError(error, res, {
+        route: '/realtime/relay/sessions/:sessionId',
+        requestId
+      });
+    }
+  });
+
+  app.post('/realtime/relay/sessions/:sessionId/events', async (req, res) => {
+    const requestId = getRequestId(res);
+    const sessionId = req.params.sessionId?.trim();
+    if (!sessionId) {
+      return res.status(400).json(
+        buildErrorPayload(requestId, {
+          error: 'Session id path parameter is required.',
+          reason: 'invalid-session-id'
+        })
+      );
+    }
+
+    const requestParse = RealtimeRelaySessionEventRequestSchema.safeParse(req.body ?? {});
+    if (!requestParse.success) {
+      logEvent(
+        'realtime.relay.event.validation-failed',
+        {
+          requestId,
+          sessionId,
+          issueCount: requestParse.error.issues.length
+        },
+        'warn'
+      );
+      return res.status(400).json(
+        buildErrorPayload(requestId, {
+          error: 'Invalid realtime relay event payload.',
+          issues: requestParse.error.issues
+        })
+      );
+    }
+
+    try {
+      const payload: RealtimeRelaySessionEventResponse = await realtimeRelay.ingestEvent(sessionId, requestParse.data.event);
+      logEvent('realtime.relay.event.completed', {
+        requestId,
+        sessionId,
+        eventType: payload.acceptedEvent.type,
+        emittedEventCount: payload.emittedEvents.length
+      });
+      return res.status(200).json(payload);
+    } catch (error) {
+      return handleRealtimeRouteError(error, res, {
+        route: '/realtime/relay/sessions/:sessionId/events',
+        requestId
+      });
+    }
+  });
+
+  app.post('/realtime/relay/sessions/:sessionId/interruption', async (req, res) => {
+    const requestId = getRequestId(res);
+    const sessionId = req.params.sessionId?.trim();
+    if (!sessionId) {
+      return res.status(400).json(
+        buildErrorPayload(requestId, {
+          error: 'Session id path parameter is required.',
+          reason: 'invalid-session-id'
+        })
+      );
+    }
+
+    const requestParse = RealtimeRelayInterruptionRequestSchema.safeParse(req.body ?? {});
+    if (!requestParse.success) {
+      logEvent(
+        'realtime.relay.interruption.validation-failed',
+        {
+          requestId,
+          sessionId,
+          issueCount: requestParse.error.issues.length
+        },
+        'warn'
+      );
+      return res.status(400).json(
+        buildErrorPayload(requestId, {
+          error: 'Invalid realtime relay interruption payload.',
+          issues: requestParse.error.issues
+        })
+      );
+    }
+
+    try {
+      const payload: RealtimeRelayInterruptionResponse = await realtimeRelay.interruptSession(sessionId, requestParse.data);
+      logEvent('realtime.relay.interruption.completed', {
+        requestId,
+        sessionId,
+        action: payload.action,
+        interruptedResponseId: payload.interruptedResponseId
+      });
+      return res.status(200).json(payload);
+    } catch (error) {
+      return handleRealtimeRouteError(error, res, {
+        route: '/realtime/relay/sessions/:sessionId/interruption',
         requestId
       });
     }

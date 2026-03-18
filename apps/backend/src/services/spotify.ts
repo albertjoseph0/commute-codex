@@ -38,6 +38,32 @@ type SpotifyConfig = {
   scopes: string[];
 };
 
+type SpotifyPlayableKind = 'track' | 'album' | 'artist' | 'playlist';
+
+type SpotifyTargetSource = 'uri' | 'url' | 'query';
+
+export type SpotifyTargetedPlaybackRequest = {
+  targetContentId?: string;
+  query?: string;
+  utterance?: string;
+};
+
+export type SpotifyResolvedPlaybackTarget = {
+  provider: 'spotify';
+  kind: SpotifyPlayableKind;
+  source: SpotifyTargetSource;
+  uri: string;
+  canonicalUrl?: string;
+  query?: string;
+  title?: string;
+  artist?: string;
+};
+
+export type SpotifyTargetedPlaybackResult = {
+  result: SpotifyPlaybackResponse;
+  target: SpotifyResolvedPlaybackTarget;
+};
+
 type PendingAuthorization = {
   codeVerifier: string;
   createdAtMs: number;
@@ -306,6 +332,65 @@ const SpotifyRecentlyPlayedResponseSchema = z
           .passthrough()
       )
       .default([])
+  })
+  .passthrough();
+
+const SpotifySearchExternalUrlsSchema = z
+  .object({
+    spotify: z.string().url().optional()
+  })
+  .passthrough()
+  .optional();
+
+const SpotifySearchArtistSchema = z
+  .object({
+    name: z.string().min(1)
+  })
+  .passthrough();
+
+const SpotifySearchTrackItemSchema = z
+  .object({
+    uri: z.string().min(1),
+    name: z.string().min(1),
+    artists: z.array(SpotifySearchArtistSchema).default([]),
+    external_urls: SpotifySearchExternalUrlsSchema
+  })
+  .passthrough();
+
+const SpotifySearchContextItemSchema = z
+  .object({
+    uri: z.string().min(1),
+    name: z.string().min(1),
+    external_urls: SpotifySearchExternalUrlsSchema
+  })
+  .passthrough();
+
+const SpotifySearchResponseSchema = z
+  .object({
+    tracks: z
+      .object({
+        items: z.array(SpotifySearchTrackItemSchema).default([])
+      })
+      .passthrough()
+      .optional(),
+    albums: z
+      .object({
+        items: z.array(SpotifySearchContextItemSchema).default([])
+      })
+      .passthrough()
+      .optional(),
+    artists: z
+      .object({
+        items: z.array(SpotifySearchContextItemSchema).default([])
+      })
+      .passthrough()
+      .optional(),
+    playlists: z
+      .object({
+        items: z.array(SpotifySearchContextItemSchema).default([])
+      })
+      .passthrough()
+      .optional()
   })
   .passthrough();
 
@@ -677,6 +762,392 @@ const requestSpotifyApiJson = async (accessToken: string, path: string): Promise
   return parseSpotifyJson(rawBody);
 };
 
+const spotifySearchKindPriority: SpotifyPlayableKind[] = ['track', 'playlist', 'album', 'artist'];
+
+const genericSpotifyPlaybackQueries = new Set([
+  'music',
+  'playback',
+  'something',
+  'something specific',
+  'something else',
+  'on',
+  'from',
+  'in',
+  'via',
+  'spotify',
+  'resume',
+  'resume playback',
+  'play',
+  'it',
+  'this',
+  'that'
+]);
+
+const normalizeOptionalText = (value: string | undefined): string | undefined => {
+  const normalized = value?.trim();
+  return normalized && normalized.length > 0 ? normalized : undefined;
+};
+
+const normalizeSearchQuery = (value: string): string | undefined => {
+  const normalized = value.replace(/\s+/gu, ' ').replace(/^['"`“”]+|['"`“”]+$/gu, '').trim();
+  if (normalized.length === 0) {
+    return undefined;
+  }
+
+  return genericSpotifyPlaybackQueries.has(normalized.toLowerCase()) ? undefined : normalized;
+};
+
+const toSpotifyCanonicalUrl = (kind: SpotifyPlayableKind, id: string): string =>
+  `https://open.spotify.com/${kind}/${encodeURIComponent(id)}`;
+
+const extractSpotifyQueryDirective = (value: string | undefined): string | undefined => {
+  const normalized = normalizeOptionalText(value);
+  if (!normalized) {
+    return undefined;
+  }
+
+  const prefixedMatch = /^query:(.+)$/iu.exec(normalized);
+  if (!prefixedMatch?.[1]) {
+    return undefined;
+  }
+
+  return normalizeSearchQuery(prefixedMatch[1]);
+};
+
+const parseSpotifyUriReference = (value: string): SpotifyResolvedPlaybackTarget | null => {
+  const normalized = value.trim();
+  const directMatch = /^spotify:(track|album|artist|playlist):([A-Za-z0-9-]+)$/iu.exec(normalized);
+  if (directMatch) {
+    const kind = directMatch[1].toLowerCase() as SpotifyPlayableKind;
+    const id = directMatch[2];
+    return {
+      provider: 'spotify',
+      kind,
+      source: 'uri',
+      uri: `spotify:${kind}:${id}`,
+      canonicalUrl: toSpotifyCanonicalUrl(kind, id)
+    };
+  }
+
+  const legacyPlaylistMatch = /^spotify:user:[^:\s]+:playlist:([A-Za-z0-9-]+)$/iu.exec(normalized);
+  if (legacyPlaylistMatch) {
+    const playlistId = legacyPlaylistMatch[1];
+    return {
+      provider: 'spotify',
+      kind: 'playlist',
+      source: 'uri',
+      uri: `spotify:playlist:${playlistId}`,
+      canonicalUrl: toSpotifyCanonicalUrl('playlist', playlistId)
+    };
+  }
+
+  const compactIdMatch = /^spotify:([A-Za-z0-9-]+)$/iu.exec(normalized);
+  if (compactIdMatch) {
+    const trackId = compactIdMatch[1];
+    return {
+      provider: 'spotify',
+      kind: 'track',
+      source: 'uri',
+      uri: `spotify:track:${trackId}`,
+      canonicalUrl: toSpotifyCanonicalUrl('track', trackId)
+    };
+  }
+
+  return null;
+};
+
+const parseSpotifyUrlReference = (value: string): SpotifyResolvedPlaybackTarget | null => {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(value);
+  } catch (_error) {
+    return null;
+  }
+
+  const host = parsedUrl.hostname.toLowerCase();
+  if (host !== 'open.spotify.com' && host !== 'play.spotify.com') {
+    return null;
+  }
+
+  const pathSegments = parsedUrl.pathname
+    .split('/')
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+  while (pathSegments[0]?.toLowerCase().startsWith('intl-')) {
+    pathSegments.shift();
+  }
+  if (pathSegments[0]?.toLowerCase() === 'embed') {
+    pathSegments.shift();
+  }
+
+  const primarySegment = pathSegments[0]?.toLowerCase();
+  const secondarySegment = pathSegments[1];
+  if (
+    secondarySegment &&
+    (primarySegment === 'track' || primarySegment === 'album' || primarySegment === 'artist' || primarySegment === 'playlist')
+  ) {
+    const kind = primarySegment as SpotifyPlayableKind;
+    const id = decodeURIComponent(secondarySegment);
+    return {
+      provider: 'spotify',
+      kind,
+      source: 'url',
+      uri: `spotify:${kind}:${id}`,
+      canonicalUrl: toSpotifyCanonicalUrl(kind, id)
+    };
+  }
+
+  if (
+    primarySegment === 'user' &&
+    pathSegments[2]?.toLowerCase() === 'playlist' &&
+    pathSegments[3] &&
+    pathSegments[1]
+  ) {
+    const playlistId = decodeURIComponent(pathSegments[3]);
+    return {
+      provider: 'spotify',
+      kind: 'playlist',
+      source: 'url',
+      uri: `spotify:playlist:${playlistId}`,
+      canonicalUrl: toSpotifyCanonicalUrl('playlist', playlistId)
+    };
+  }
+
+  return null;
+};
+
+const trimTrailingReferencePunctuation = (value: string): string => value.replace(/[),.;!?]+$/gu, '').trim();
+
+const extractSpotifyReferenceFromText = (value: string | undefined): string | undefined => {
+  if (!value) {
+    return undefined;
+  }
+
+  const spotifyUriMatch = value.match(/spotify:(?:track|album|artist|playlist):[A-Za-z0-9-]+/iu);
+  if (spotifyUriMatch?.[0]) {
+    return trimTrailingReferencePunctuation(spotifyUriMatch[0]);
+  }
+
+  const legacyPlaylistUriMatch = value.match(/spotify:user:[^:\s]+:playlist:[A-Za-z0-9-]+/iu);
+  if (legacyPlaylistUriMatch?.[0]) {
+    return trimTrailingReferencePunctuation(legacyPlaylistUriMatch[0]);
+  }
+
+  const spotifyUrlMatch = value.match(/https?:\/\/(?:open|play)\.spotify\.com\/[^\s]+/iu);
+  if (spotifyUrlMatch?.[0]) {
+    return trimTrailingReferencePunctuation(spotifyUrlMatch[0]);
+  }
+
+  return undefined;
+};
+
+const resolveDirectSpotifyTarget = (
+  request: SpotifyTargetedPlaybackRequest
+): SpotifyResolvedPlaybackTarget | null => {
+  const candidates = [
+    normalizeOptionalText(request.targetContentId),
+    normalizeOptionalText(request.query),
+    extractSpotifyReferenceFromText(request.utterance)
+  ].filter((candidate): candidate is string => Boolean(candidate));
+
+  for (const candidate of candidates) {
+    const parsedUri = parseSpotifyUriReference(candidate);
+    if (parsedUri) {
+      return parsedUri;
+    }
+
+    const parsedUrl = parseSpotifyUrlReference(candidate);
+    if (parsedUrl) {
+      return parsedUrl;
+    }
+  }
+
+  return null;
+};
+
+const extractSpotifyQueryFromUtterance = (utterance: string | undefined): string | undefined => {
+  const normalizedUtterance = normalizeOptionalText(utterance);
+  if (!normalizedUtterance) {
+    return undefined;
+  }
+
+  let query = normalizedUtterance.replace(/\s+/gu, ' ');
+  query = query.replace(/^(?:please\s+)?(?:can you\s+)?(?:play|resume|start)\s+/iu, '');
+  query = query.replace(/^(?:on|from|in|via)\s+spotify\b/iu, '');
+  query = query.replace(/\s+(?:on|from|in|via)\s+spotify\b/iu, '');
+  query = query.replace(/\bspotify\b/iu, '');
+  query = query.replace(/^(?:on|from|in|via)\s+/iu, '');
+  query = query.replace(/\bplease\b/giu, '');
+
+  return normalizeSearchQuery(query);
+};
+
+const resolveSpotifySearchQuery = (request: SpotifyTargetedPlaybackRequest): string | undefined => {
+  const directQuery = normalizeOptionalText(request.query);
+  if (directQuery) {
+    const prefixedQuery = extractSpotifyQueryDirective(directQuery);
+    return prefixedQuery ?? normalizeSearchQuery(directQuery);
+  }
+
+  const targetContentDirective = extractSpotifyQueryDirective(request.targetContentId);
+  if (targetContentDirective) {
+    return targetContentDirective;
+  }
+
+  return extractSpotifyQueryFromUtterance(request.utterance);
+};
+
+const resolveSpotifySearchOrder = (query: string): SpotifyPlayableKind[] => {
+  const normalized = query.toLowerCase();
+
+  if (/\bplaylist\b/u.test(normalized)) {
+    return ['playlist', 'track', 'album', 'artist'];
+  }
+
+  if (/\balbum\b/u.test(normalized)) {
+    return ['album', 'track', 'artist', 'playlist'];
+  }
+
+  if (/\bartist\b/u.test(normalized)) {
+    return ['artist', 'track', 'album', 'playlist'];
+  }
+
+  if (/\b(song|track)\b/u.test(normalized)) {
+    return ['track', 'album', 'artist', 'playlist'];
+  }
+
+  return spotifySearchKindPriority;
+};
+
+const searchSpotifyPlaybackTarget = async (
+  accessToken: string,
+  query: string
+): Promise<SpotifyResolvedPlaybackTarget | null> => {
+  const params = new URLSearchParams({
+    q: query,
+    type: 'track,playlist,album,artist',
+    limit: '5'
+  });
+  const payload = SpotifySearchResponseSchema.parse(await requestSpotifyApiJson(accessToken, `/search?${params.toString()}`));
+  const searchOrder = resolveSpotifySearchOrder(query);
+
+  for (const kind of searchOrder) {
+    if (kind === 'track') {
+      const track = payload.tracks?.items[0];
+      if (track) {
+        const artists = track.artists
+          .map((artist) => artist.name.trim())
+          .filter((artistName) => artistName.length > 0)
+          .join(', ');
+        return {
+          provider: 'spotify',
+          kind: 'track',
+          source: 'query',
+          uri: track.uri,
+          canonicalUrl: track.external_urls?.spotify,
+          query,
+          title: track.name,
+          artist: artists.length > 0 ? artists : undefined
+        };
+      }
+      continue;
+    }
+
+    if (kind === 'playlist') {
+      const playlist = payload.playlists?.items[0];
+      if (playlist) {
+        return {
+          provider: 'spotify',
+          kind: 'playlist',
+          source: 'query',
+          uri: playlist.uri,
+          canonicalUrl: playlist.external_urls?.spotify,
+          query,
+          title: playlist.name
+        };
+      }
+      continue;
+    }
+
+    if (kind === 'album') {
+      const album = payload.albums?.items[0];
+      if (album) {
+        return {
+          provider: 'spotify',
+          kind: 'album',
+          source: 'query',
+          uri: album.uri,
+          canonicalUrl: album.external_urls?.spotify,
+          query,
+          title: album.name
+        };
+      }
+      continue;
+    }
+
+    const artist = payload.artists?.items[0];
+    if (artist) {
+      return {
+        provider: 'spotify',
+        kind: 'artist',
+        source: 'query',
+        uri: artist.uri,
+        canonicalUrl: artist.external_urls?.spotify,
+        query,
+        title: artist.name,
+        artist: artist.name
+      };
+    }
+  }
+
+  return null;
+};
+
+const resolveSimulatorSpotifyQueryTarget = (query: string): SpotifyResolvedPlaybackTarget | null => {
+  const normalizedQuery = normalizeSearchQuery(query);
+  if (!normalizedQuery) {
+    return null;
+  }
+
+  const lowerCasedQuery = normalizedQuery.toLowerCase();
+  const matchedItem =
+    simulatorSpotifyItems.find((item) => {
+      const title = item.title.toLowerCase();
+      const artist = item.artist.toLowerCase();
+      const album = item.album.toLowerCase();
+      return (
+        title.includes(lowerCasedQuery) ||
+        artist.includes(lowerCasedQuery) ||
+        album.includes(lowerCasedQuery) ||
+        lowerCasedQuery.includes(title) ||
+        lowerCasedQuery.includes(artist)
+      );
+    }) ?? simulatorSpotifyItems[0];
+
+  return {
+    provider: 'spotify',
+    kind: 'track',
+    source: 'query',
+    uri: `spotify:track:${matchedItem.externalId}`,
+    canonicalUrl: matchedItem.canonicalUrl,
+    query: normalizedQuery,
+    title: matchedItem.title,
+    artist: matchedItem.artist
+  };
+};
+
+const buildTargetedPlaybackBody = (target: SpotifyResolvedPlaybackTarget): { uris?: [string]; context_uri?: string } => {
+  if (target.kind === 'track') {
+    return {
+      uris: [target.uri]
+    };
+  }
+
+  return {
+    context_uri: target.uri
+  };
+};
+
 const normalizePlayedAt = (value: string | undefined): string | undefined => {
   if (!value) {
     return undefined;
@@ -887,40 +1358,50 @@ const playbackCommandConfig: Record<SpotifyPlaybackAction, { method: 'PUT' | 'PO
   next: { method: 'POST', path: '/me/player/next' }
 };
 
-export const executeSpotifyPlaybackAction = async (
-  action: SpotifyPlaybackAction
-): Promise<SpotifyPlaybackResponse> => {
-  if (env.simulator.enabled) {
-    ensureSimulatorUserTokens();
-    logEvent('provider.spotify.playback.simulator', {
-      provider: SPOTIFY_PROVIDER,
-      action
-    });
-    return SpotifyPlaybackResponseSchema.parse({
-      status: 'ok',
-      action,
-      executedAt: new Date().toISOString()
-    });
-  }
+type SpotifyPlaybackRequest = {
+  action: SpotifyPlaybackAction;
+  method: 'PUT' | 'POST';
+  path: string;
+  accessToken: string;
+  operation: string;
+  body?: { uris?: [string]; context_uri?: string };
+  context?: Record<string, unknown>;
+};
 
-  const accessToken = await ensureValidUserAccessToken();
-  const command = playbackCommandConfig[action];
+const executeSpotifyPlaybackRequest = async ({
+  action,
+  method,
+  path,
+  accessToken,
+  operation,
+  body,
+  context
+}: SpotifyPlaybackRequest): Promise<SpotifyPlaybackResponse> => {
   logEvent('provider.spotify.playback.start', {
     provider: SPOTIFY_PROVIDER,
-    action
+    action,
+    ...context
   });
+
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${accessToken}`
+  };
+  let serializedBody: string | undefined;
+  if (body !== undefined) {
+    headers['content-type'] = 'application/json';
+    serializedBody = JSON.stringify(body);
+  }
 
   let response: Response;
   try {
     response = await fetchWithTimeoutAndRetry(
-      `${SPOTIFY_API_BASE_URL}${command.path}`,
+      `${SPOTIFY_API_BASE_URL}${path}`,
       {
-        method: command.method,
-        headers: {
-          authorization: `Bearer ${accessToken}`
-        }
+        method,
+        headers,
+        body: serializedBody
       },
-      spotifyFetchOptions(`spotify-playback-${action}`, 0)
+      spotifyFetchOptions(operation, 0)
     );
   } catch (error) {
     if (error instanceof UpstreamFetchError) {
@@ -939,7 +1420,8 @@ export const executeSpotifyPlaybackAction = async (
     logEvent('provider.spotify.playback.finish', {
       provider: SPOTIFY_PROVIDER,
       action,
-      status: 'ok'
+      status: 'ok',
+      ...context
     });
     return SpotifyPlaybackResponseSchema.parse({
       status: 'ok',
@@ -957,7 +1439,8 @@ export const executeSpotifyPlaybackAction = async (
       provider: SPOTIFY_PROVIDER,
       action,
       statusCode: response.status,
-      reason: message
+      reason: message,
+      ...context
     },
     'warn'
   );
@@ -981,4 +1464,113 @@ export const executeSpotifyPlaybackAction = async (
     response.status,
     'spotify-playback-failed'
   );
+};
+
+export const executeSpotifyPlaybackAction = async (
+  action: SpotifyPlaybackAction
+): Promise<SpotifyPlaybackResponse> => {
+  if (env.simulator.enabled) {
+    ensureSimulatorUserTokens();
+    logEvent('provider.spotify.playback.simulator', {
+      provider: SPOTIFY_PROVIDER,
+      action
+    });
+    return SpotifyPlaybackResponseSchema.parse({
+      status: 'ok',
+      action,
+      executedAt: new Date().toISOString()
+    });
+  }
+
+  const command = playbackCommandConfig[action];
+  const accessToken = await ensureValidUserAccessToken();
+  return executeSpotifyPlaybackRequest({
+    action,
+    method: command.method,
+    path: command.path,
+    accessToken,
+    operation: `spotify-playback-${action}`
+  });
+};
+
+export const executeSpotifyTargetedPlayback = async (
+  request: SpotifyTargetedPlaybackRequest
+): Promise<SpotifyTargetedPlaybackResult> => {
+  const directTarget = resolveDirectSpotifyTarget(request);
+  const resolvedQuery = resolveSpotifySearchQuery(request);
+
+  if (env.simulator.enabled) {
+    ensureSimulatorUserTokens();
+    const resolvedTarget = directTarget ?? (resolvedQuery ? resolveSimulatorSpotifyQueryTarget(resolvedQuery) : null);
+    if (!resolvedTarget) {
+      throw new SpotifyRequestError(
+        'Spotify targeted playback requires a Spotify URI/URL or a search query.',
+        400,
+        400,
+        'spotify-target-required'
+      );
+    }
+
+    logEvent('provider.spotify.playback.targeted.simulator', {
+      provider: SPOTIFY_PROVIDER,
+      targetKind: resolvedTarget.kind,
+      targetSource: resolvedTarget.source,
+      hasQuery: Boolean(resolvedTarget.query)
+    });
+
+    return {
+      result: SpotifyPlaybackResponseSchema.parse({
+        status: 'ok',
+        action: 'play',
+        executedAt: new Date().toISOString()
+      }),
+      target: resolvedTarget
+    };
+  }
+
+  const accessToken = await ensureValidUserAccessToken();
+  const resolvedTarget = directTarget ?? (resolvedQuery ? await searchSpotifyPlaybackTarget(accessToken, resolvedQuery) : null);
+  if (!resolvedTarget) {
+    if (resolvedQuery) {
+      throw new SpotifyRequestError(
+        `No Spotify content was found for "${resolvedQuery}".`,
+        404,
+        404,
+        'spotify-target-not-found'
+      );
+    }
+
+    throw new SpotifyRequestError(
+      'Spotify targeted playback requires a Spotify URI/URL or a search query.',
+      400,
+      400,
+      'spotify-target-required'
+    );
+  }
+
+  logEvent('provider.spotify.playback.targeted.resolved', {
+    provider: SPOTIFY_PROVIDER,
+    targetKind: resolvedTarget.kind,
+    targetSource: resolvedTarget.source,
+    hasCanonicalUrl: Boolean(resolvedTarget.canonicalUrl),
+    hasQuery: Boolean(resolvedTarget.query)
+  });
+
+  const result = await executeSpotifyPlaybackRequest({
+    action: 'play',
+    method: playbackCommandConfig.play.method,
+    path: playbackCommandConfig.play.path,
+    accessToken,
+    operation: 'spotify-playback-targeted',
+    body: buildTargetedPlaybackBody(resolvedTarget),
+    context: {
+      targetKind: resolvedTarget.kind,
+      targetSource: resolvedTarget.source
+    }
+  });
+
+  return {
+    result,
+    target: resolvedTarget
+  };
 };

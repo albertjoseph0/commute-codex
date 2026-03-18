@@ -445,6 +445,22 @@ export type VoiceSearchIntent = z.infer<typeof VoiceSearchIntentSchema>;
 export type VoiceQaIntent = z.infer<typeof VoiceQaIntentSchema>;
 export type VoiceIntent = z.infer<typeof VoiceIntentSchema>;
 
+export const IntentRouteSchema = z.enum(['playback', 'article-narration', 'search', 'qa']);
+export type IntentRoute = z.infer<typeof IntentRouteSchema>;
+
+export const RoutedIntentResponseSchema = z
+  .object({
+    intentId: NonEmptyStringSchema,
+    handledAt: IsoDateStringSchema,
+    route: IntentRouteSchema,
+    action: NonEmptyStringSchema,
+    adapter: NonEmptyStringSchema,
+    payload: z.unknown()
+  })
+  .strict();
+
+export type RoutedIntentResponse = z.infer<typeof RoutedIntentResponseSchema>;
+
 export const RealtimeModalitySchema = z.enum(['text', 'audio']);
 export type RealtimeModality = z.infer<typeof RealtimeModalitySchema>;
 
@@ -530,6 +546,396 @@ export const RealtimeClientSecretResponseSchema = z
   .strict();
 
 export type RealtimeClientSecretResponse = z.infer<typeof RealtimeClientSecretResponseSchema>;
+
+export const RealtimeRelaySessionConfigSchema = z
+  .object({
+    transport: RealtimeTransportSchema.default('websocket'),
+    modalities: z.array(RealtimeModalitySchema).nonempty().default(['text', 'audio']),
+    voice: NonEmptyStringSchema.optional(),
+    instructions: z.string().min(1).max(4000).optional()
+  })
+  .strict();
+
+export type RealtimeRelaySessionConfig = z.infer<typeof RealtimeRelaySessionConfigSchema>;
+
+export const RealtimeRelaySessionCreateRequestSchema = RealtimeRelaySessionConfigSchema.extend({
+  metadata: z.record(z.unknown()).default({})
+}).strict();
+
+export type RealtimeRelaySessionCreateRequest = z.infer<typeof RealtimeRelaySessionCreateRequestSchema>;
+
+export const RealtimeRelaySessionUpdateSchema = z
+  .object({
+    modalities: z.array(RealtimeModalitySchema).nonempty().optional(),
+    voice: NonEmptyStringSchema.nullable().optional(),
+    instructions: z.string().min(1).max(4000).nullable().optional()
+  })
+  .strict()
+  .refine((value) => Object.keys(value).length > 0, {
+    message: 'At least one session field must be provided.'
+  });
+
+export type RealtimeRelaySessionUpdate = z.infer<typeof RealtimeRelaySessionUpdateSchema>;
+
+const RealtimeRelayConversationInputContentSchema = z
+  .object({
+    type: z.literal('input_text'),
+    text: NonEmptyStringSchema
+  })
+  .strict();
+
+export const RealtimeRelaySessionUpdateEventSchema = z
+  .object({
+    type: z.literal('session.update'),
+    eventId: NonEmptyStringSchema.optional(),
+    session: RealtimeRelaySessionUpdateSchema
+  })
+  .strict();
+
+export type RealtimeRelaySessionUpdateEvent = z.infer<typeof RealtimeRelaySessionUpdateEventSchema>;
+
+export const RealtimeRelayConversationItemCreateEventSchema = z
+  .object({
+    type: z.literal('conversation.item.create'),
+    eventId: NonEmptyStringSchema.optional(),
+    item: z
+      .object({
+        type: z.literal('message').default('message'),
+        role: z.literal('user'),
+        content: z.array(RealtimeRelayConversationInputContentSchema).nonempty()
+      })
+      .strict()
+  })
+  .strict();
+
+export type RealtimeRelayConversationItemCreateEvent = z.infer<typeof RealtimeRelayConversationItemCreateEventSchema>;
+
+export const RealtimeRelayInputAudioBufferAppendEventSchema = z
+  .object({
+    type: z.literal('input_audio_buffer.append'),
+    eventId: NonEmptyStringSchema.optional(),
+    audio: NonEmptyStringSchema
+  })
+  .strict();
+
+export type RealtimeRelayInputAudioBufferAppendEvent = z.infer<typeof RealtimeRelayInputAudioBufferAppendEventSchema>;
+
+export const RealtimeRelayInputAudioBufferCommitEventSchema = z
+  .object({
+    type: z.literal('input_audio_buffer.commit'),
+    eventId: NonEmptyStringSchema.optional(),
+    transcript: NonEmptyStringSchema.optional()
+  })
+  .strict();
+
+export type RealtimeRelayInputAudioBufferCommitEvent = z.infer<typeof RealtimeRelayInputAudioBufferCommitEventSchema>;
+
+export const RealtimeRelayInputAudioBufferClearEventSchema = z
+  .object({
+    type: z.literal('input_audio_buffer.clear'),
+    eventId: NonEmptyStringSchema.optional()
+  })
+  .strict();
+
+export type RealtimeRelayInputAudioBufferClearEvent = z.infer<typeof RealtimeRelayInputAudioBufferClearEventSchema>;
+
+export const RealtimeRelayResponseCreatePayloadSchema = z
+  .object({
+    modalities: z.array(RealtimeModalitySchema).nonempty().optional(),
+    instructions: z.string().min(1).max(4000).optional()
+  })
+  .strict();
+
+export type RealtimeRelayResponseCreatePayload = z.infer<typeof RealtimeRelayResponseCreatePayloadSchema>;
+
+export const RealtimeRelayResponseCreateEventSchema = z
+  .object({
+    type: z.literal('response.create'),
+    eventId: NonEmptyStringSchema.optional(),
+    response: RealtimeRelayResponseCreatePayloadSchema.optional()
+  })
+  .strict();
+
+export type RealtimeRelayResponseCreateEvent = z.infer<typeof RealtimeRelayResponseCreateEventSchema>;
+
+export const RealtimeRelayResponseCancelEventSchema = z
+  .object({
+    type: z.literal('response.cancel'),
+    eventId: NonEmptyStringSchema.optional(),
+    responseId: NonEmptyStringSchema.optional()
+  })
+  .strict();
+
+export type RealtimeRelayResponseCancelEvent = z.infer<typeof RealtimeRelayResponseCancelEventSchema>;
+
+export const RealtimeRelayToolCallNameSchema = z.enum(['intent.route']);
+export type RealtimeRelayToolCallName = z.infer<typeof RealtimeRelayToolCallNameSchema>;
+
+export const RealtimeRelayIntentRouteToolCallSchema = z
+  .object({
+    name: z.literal('intent.route'),
+    arguments: z
+      .object({
+        intent: VoiceIntentSchema
+      })
+      .strict()
+  })
+  .strict();
+
+export type RealtimeRelayIntentRouteToolCall = z.infer<typeof RealtimeRelayIntentRouteToolCallSchema>;
+
+export const RealtimeRelayToolCallSchema = z.discriminatedUnion('name', [RealtimeRelayIntentRouteToolCallSchema]);
+export type RealtimeRelayToolCall = z.infer<typeof RealtimeRelayToolCallSchema>;
+
+export const RealtimeRelayToolCallEventSchema = z
+  .object({
+    type: z.literal('tool.call'),
+    eventId: NonEmptyStringSchema.optional(),
+    responseId: NonEmptyStringSchema.optional(),
+    toolCallId: NonEmptyStringSchema.optional(),
+    toolCall: RealtimeRelayToolCallSchema
+  })
+  .strict();
+
+export type RealtimeRelayToolCallEvent = z.infer<typeof RealtimeRelayToolCallEventSchema>;
+
+export const RealtimeRelayToolCallErrorSchema = z
+  .object({
+    code: NonEmptyStringSchema,
+    message: NonEmptyStringSchema
+  })
+  .strict();
+
+export type RealtimeRelayToolCallError = z.infer<typeof RealtimeRelayToolCallErrorSchema>;
+
+export const RealtimeRelayToolCallSuccessResultSchema = z
+  .object({
+    toolCallId: NonEmptyStringSchema,
+    name: RealtimeRelayToolCallNameSchema,
+    status: z.literal('succeeded'),
+    completedAt: IsoDateStringSchema,
+    output: z
+      .object({
+        routedIntent: RoutedIntentResponseSchema
+      })
+      .strict()
+  })
+  .strict();
+
+export type RealtimeRelayToolCallSuccessResult = z.infer<typeof RealtimeRelayToolCallSuccessResultSchema>;
+
+export const RealtimeRelayToolCallFailureResultSchema = z
+  .object({
+    toolCallId: NonEmptyStringSchema,
+    name: RealtimeRelayToolCallNameSchema,
+    status: z.literal('failed'),
+    completedAt: IsoDateStringSchema,
+    error: RealtimeRelayToolCallErrorSchema
+  })
+  .strict();
+
+export type RealtimeRelayToolCallFailureResult = z.infer<typeof RealtimeRelayToolCallFailureResultSchema>;
+
+export const RealtimeRelayToolCallResultSchema = z.discriminatedUnion('status', [
+  RealtimeRelayToolCallSuccessResultSchema,
+  RealtimeRelayToolCallFailureResultSchema
+]);
+
+export type RealtimeRelayToolCallResult = z.infer<typeof RealtimeRelayToolCallResultSchema>;
+
+export const RealtimeRelayToolCallRequestedEventDetailsSchema = z
+  .object({
+    toolCallId: NonEmptyStringSchema,
+    name: RealtimeRelayToolCallNameSchema,
+    responseId: NonEmptyStringSchema.optional()
+  })
+  .strict();
+
+export type RealtimeRelayToolCallRequestedEventDetails = z.infer<typeof RealtimeRelayToolCallRequestedEventDetailsSchema>;
+
+export const RealtimeRelayToolCallResultEventDetailsSchema = z
+  .object({
+    result: RealtimeRelayToolCallResultSchema
+  })
+  .strict();
+
+export type RealtimeRelayToolCallResultEventDetails = z.infer<typeof RealtimeRelayToolCallResultEventDetailsSchema>;
+
+export const RealtimeRelayClientEventSchema = z.discriminatedUnion('type', [
+  RealtimeRelaySessionUpdateEventSchema,
+  RealtimeRelayConversationItemCreateEventSchema,
+  RealtimeRelayInputAudioBufferAppendEventSchema,
+  RealtimeRelayInputAudioBufferCommitEventSchema,
+  RealtimeRelayInputAudioBufferClearEventSchema,
+  RealtimeRelayResponseCreateEventSchema,
+  RealtimeRelayResponseCancelEventSchema,
+  RealtimeRelayToolCallEventSchema
+]);
+
+export type RealtimeRelayClientEvent = z.infer<typeof RealtimeRelayClientEventSchema>;
+
+export const RealtimeRelayModeSchema = z.enum(['simulator', 'live']);
+export type RealtimeRelayMode = z.infer<typeof RealtimeRelayModeSchema>;
+
+export const RealtimeRelayTurnRoleSchema = z.enum(['user', 'assistant']);
+export type RealtimeRelayTurnRole = z.infer<typeof RealtimeRelayTurnRoleSchema>;
+
+export const RealtimeRelayResponseStatusSchema = z.enum(['pending', 'completed', 'cancelled']);
+export type RealtimeRelayResponseStatus = z.infer<typeof RealtimeRelayResponseStatusSchema>;
+
+export const RealtimeRelayConversationTurnSchema = z
+  .object({
+    id: NonEmptyStringSchema,
+    role: RealtimeRelayTurnRoleSchema,
+    modality: RealtimeModalitySchema,
+    text: NonEmptyStringSchema,
+    createdAt: IsoDateStringSchema,
+    sourceEventType: NonEmptyStringSchema,
+    responseId: NonEmptyStringSchema.optional()
+  })
+  .strict();
+
+export type RealtimeRelayConversationTurn = z.infer<typeof RealtimeRelayConversationTurnSchema>;
+
+export const RealtimeRelayResponseSchema = z
+  .object({
+    id: NonEmptyStringSchema,
+    status: RealtimeRelayResponseStatusSchema,
+    createdAt: IsoDateStringSchema,
+    completedAt: IsoDateStringSchema.optional(),
+    cancelledAt: IsoDateStringSchema.optional(),
+    outputText: NonEmptyStringSchema.optional(),
+    triggerEventId: NonEmptyStringSchema.optional()
+  })
+  .strict();
+
+export type RealtimeRelayResponse = z.infer<typeof RealtimeRelayResponseSchema>;
+
+export const RealtimeRelayAudioBufferStateSchema = z
+  .object({
+    chunkCount: z.number().int().nonnegative(),
+    byteCount: z.number().int().nonnegative(),
+    lastCommittedAt: IsoDateStringSchema.optional()
+  })
+  .strict();
+
+export type RealtimeRelayAudioBufferState = z.infer<typeof RealtimeRelayAudioBufferStateSchema>;
+
+export const RealtimeRelaySessionSchema = z
+  .object({
+    id: NonEmptyStringSchema,
+    provider: z.literal('azure-openai'),
+    mode: RealtimeRelayModeSchema,
+    endpoint: UrlStringSchema,
+    model: NonEmptyStringSchema,
+    createdAt: IsoDateStringSchema,
+    updatedAt: IsoDateStringSchema,
+    config: RealtimeRelaySessionConfigSchema,
+    audioBuffer: RealtimeRelayAudioBufferStateSchema,
+    pendingResponseId: NonEmptyStringSchema.optional(),
+    conversation: z.array(RealtimeRelayConversationTurnSchema).default([]),
+    responses: z.array(RealtimeRelayResponseSchema).default([]),
+    toolCalls: z.array(RealtimeRelayToolCallResultSchema).default([]),
+    metadata: z.record(z.unknown()).default({})
+  })
+  .strict();
+
+export type RealtimeRelaySession = z.infer<typeof RealtimeRelaySessionSchema>;
+
+export const RealtimeRelayServerEventTypeSchema = z.enum([
+  'session.created',
+  'session.updated',
+  'conversation.turn.created',
+  'input_audio_buffer.appended',
+  'input_audio_buffer.committed',
+  'input_audio_buffer.cleared',
+  'response.created',
+  'response.completed',
+  'response.cancelled',
+  'tool.call.requested',
+  'tool.call.result',
+  'relay.notice'
+]);
+
+export type RealtimeRelayServerEventType = z.infer<typeof RealtimeRelayServerEventTypeSchema>;
+
+export const RealtimeRelayServerEventSchema = z
+  .object({
+    eventId: NonEmptyStringSchema,
+    type: RealtimeRelayServerEventTypeSchema,
+    sessionId: NonEmptyStringSchema,
+    emittedAt: IsoDateStringSchema,
+    responseId: NonEmptyStringSchema.optional(),
+    details: z.record(z.unknown()).default({})
+  })
+  .strict();
+
+export type RealtimeRelayServerEvent = z.infer<typeof RealtimeRelayServerEventSchema>;
+
+export const RealtimeRelaySessionCreateResponseSchema = z
+  .object({
+    session: RealtimeRelaySessionSchema,
+    emittedEvents: z.array(RealtimeRelayServerEventSchema)
+  })
+  .strict();
+
+export type RealtimeRelaySessionCreateResponse = z.infer<typeof RealtimeRelaySessionCreateResponseSchema>;
+
+export const RealtimeRelaySessionReadResponseSchema = z
+  .object({
+    session: RealtimeRelaySessionSchema
+  })
+  .strict();
+
+export type RealtimeRelaySessionReadResponse = z.infer<typeof RealtimeRelaySessionReadResponseSchema>;
+
+export const RealtimeRelaySessionEventRequestSchema = z
+  .object({
+    event: RealtimeRelayClientEventSchema
+  })
+  .strict();
+
+export type RealtimeRelaySessionEventRequest = z.infer<typeof RealtimeRelaySessionEventRequestSchema>;
+
+export const RealtimeRelaySessionEventResponseSchema = z
+  .object({
+    session: RealtimeRelaySessionSchema,
+    acceptedEvent: RealtimeRelayClientEventSchema,
+    emittedEvents: z.array(RealtimeRelayServerEventSchema),
+    toolCallResult: RealtimeRelayToolCallResultSchema.optional()
+  })
+  .strict();
+
+export type RealtimeRelaySessionEventResponse = z.infer<typeof RealtimeRelaySessionEventResponseSchema>;
+
+export const RealtimeRelayInterruptionActionSchema = z.enum([
+  'cancel_pending_response',
+  'clear_audio_buffer',
+  'cancel_and_clear'
+]);
+
+export type RealtimeRelayInterruptionAction = z.infer<typeof RealtimeRelayInterruptionActionSchema>;
+
+export const RealtimeRelayInterruptionRequestSchema = z
+  .object({
+    action: RealtimeRelayInterruptionActionSchema.default('cancel_and_clear'),
+    responseId: NonEmptyStringSchema.optional()
+  })
+  .strict();
+
+export type RealtimeRelayInterruptionRequest = z.infer<typeof RealtimeRelayInterruptionRequestSchema>;
+
+export const RealtimeRelayInterruptionResponseSchema = z
+  .object({
+    session: RealtimeRelaySessionSchema,
+    action: RealtimeRelayInterruptionActionSchema,
+    interruptedResponseId: NonEmptyStringSchema.optional(),
+    clearedAudioBuffer: z.boolean(),
+    emittedEvents: z.array(RealtimeRelayServerEventSchema)
+  })
+  .strict();
+
+export type RealtimeRelayInterruptionResponse = z.infer<typeof RealtimeRelayInterruptionResponseSchema>;
 
 export const SpotifyPlaybackActionSchema = z.enum(['pause', 'play', 'next']);
 export type SpotifyPlaybackAction = z.infer<typeof SpotifyPlaybackActionSchema>;

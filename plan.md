@@ -168,24 +168,176 @@ Goal was to make provider login truly clickable in Simulator.
   - `npm run build`
   - `swift test --package-path apps/ios` (34 tests passing)
 
-## Current Active Plan (Part 10 — Post-auth Commute Experience)
+## Part 10 — Post-auth Commute Experience (Completed)
 Goal: after OAuth, deliver full v1 flow with article links included:
 `Connect providers -> Add link(s) -> Start commute -> queue/now playing -> interrupt controls`
 
-### Active implementation gaps
-1. Wire `Add link` to backend `/articles/extract` and store extracted narration/article metadata in iOS state.
-2. Build queue on `Start` with Spotify + YouTube + extracted article narration items via `/curation/queue/today/build`.
-3. Transition session `ready -> active`, then show queue summary and now-playing state from backend session data.
-4. Wire play/pause/next and “play something specific” interrupt path via intent routing.
-5. Add strict e2e checks for: login -> add link -> start commute -> queue -> playback controls.
+### Part 10 implementation delivered
+1. `Add link` now supports backend extraction via `/articles/extract`, and extracted narration metadata is stored in iOS shell state.
+2. `Start commute` now builds queue via `/curation/queue/today/build` using Spotify + YouTube + extracted article narration items.
+3. Session lifecycle is now advanced via `/curation/sessions/:sessionId/transition` (`ready -> active`), and iOS now-playing state is sourced from backend session/queue data.
+4. Playback controls (`play/pause/next`) and a “play something specific” interrupt action are now routed through `/intents/route`.
+5. Added integrated product smoke coverage for `add link -> queue build -> session active -> playback intent routing`.
 
 ### Execution todos (current)
-- `product-wire-add-link-extraction` (pending)
-- `product-wire-queue-build` (pending; depends on add-link extraction)
-- `product-wire-session-playback` (pending; depends on queue build)
-- `product-wire-voice-controls` (pending; depends on session/playback wiring)
-- `product-e2e-harden` (pending; after the above)
+- `product-wire-add-link-extraction` (done)
+- `product-wire-queue-build` (done)
+- `product-wire-session-playback` (done)
+- `product-wire-voice-controls` (done)
+- `product-e2e-harden` (done)
 - `product-remove-add-link-step` (blocked/superseded; not applicable to current v1 scope)
 
 ### Deferred after current v1
 - Additional non-Spotify/YouTube providers (podcasts/audiobooks) remain deferred.
+
+## Next Active Plan (Part 11 — Albert Realtime Loop + Live Promotion)
+Goal: complete the original product behavior where Albert runs a live realtime commute conversation, handles interruptions, and remains usable hands-free during driving.
+
+### Part 11 status snapshot
+1. Realtime relay/session orchestration is implemented (`/realtime/relay/sessions`, event ingestion, interruption handling) with tool-call bridging into `intent.route`.
+2. Deterministic simulator coverage now includes realtime turn-taking + barge-in (`check:realtime-e2e-gate`) and is wired into staged gates.
+3. Live-provider/device promotion still requires macOS + iPhone execution; Ubuntu can only run backend-first prerequisites and report blocker status.
+
+### Part 11 scope
+1. Implement backend Realtime relay/session orchestration so Albert can run live conversation turns (not only secret issuance).
+2. Bridge Realtime function/tool calls to existing backend intent and playback controls.
+3. Wire iOS app-host realtime session handling for mic input, assistant output, and interruption-safe control handoff.
+4. Add deterministic simulator smoke/e2e coverage for realtime turn-taking + barge-in.
+5. Run strict live-provider/device promotion checks on macOS + iPhone 16 Pro (+ Tesla control fallback verification).
+
+### Part 11 execution todos (new)
+- `part11-realtime-relay-loop` (done; backend relay/session APIs + simulator relay smoke added)
+- `part11-intent-tool-bridge` (done; realtime relay tool.call -> `intent.route` execution + structured result events wired)
+- `part11-ios-realtime-session-client` (done; iOS backend client/state/view + app host updated for realtime relay session/input/interrupt handling)
+- `part11-realtime-e2e-gates` (done; deterministic simulator turn-taking/barge-in gate added + wired into staged e2e)
+- `part11-live-device-promotion` (done; added `check:live-device-promotion` with Linux-safe prerequisites + explicit macOS/iPhone blocker semantics and physical fallback checklist handoff)
+
+### Dependency order
+`part11-realtime-relay-loop` -> (`part11-intent-tool-bridge` + `part11-ios-realtime-session-client`) -> `part11-realtime-e2e-gates` -> `part11-live-device-promotion`
+
+## Linux Ubuntu Build Snapshot (2026-03-18)
+- Environment: Ubuntu server (no Xcode/iOS Simulator toolchain available).
+- `npm run build` passes (contracts + backend compile successfully).
+- Linux-friendly verification results:
+  - `check-backend-health`: passed.
+  - `check-curation-smoke`: passed.
+  - `check-product-flow-smoke`: passed (`SIMULATOR_MODE=true`, includes extraction -> queue -> transition -> intent-route controls).
+  - `check-realtime-smoke`: failed (`503`) until Azure realtime env is configured (`AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_DEPLOYMENT` or `AZURE_OPENAI_REALTIME_MODEL`).
+  - `check-youtube-smoke`: blocked pending `YOUTUBE_API_KEY`.
+  - `check-spotify-smoke`: failed (`503`) pending Spotify env (`SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, `SPOTIFY_REDIRECT_URI`).
+- iOS-specific checks are currently not runnable on this host:
+  - `swift` CLI missing (`swift: command not found`).
+  - `xcrun` missing (`check-ios-simulator` exits `127`).
+  - `check:live-device-promotion` now runs Linux-safe prerequisites, then exits `2` with actionable macOS+iPhone/Tesla instructions.
+
+### Next steps (immediate, Linux + macOS split)
+1. Configure missing live env vars (`AZURE_OPENAI_*`, `SPOTIFY_*`, `YOUTUBE_*`) on secure local/CI secrets before strict gates.
+2. Keep Ubuntu running backend-first checks (`build`, `check-backend-health`, `check-curation-smoke`, `check-product-flow-smoke`, `check:realtime-e2e-gate`) as regression guardrails.
+3. Use macOS + Xcode runner for iOS/simulator gates (`check-ios-simulator`, `check:simulator-e2e`, Maestro loop when needed).
+4. Use `npm run check:live-device-promotion` as the strict promotion gate: Linux executes safe prerequisites and exits `2`, while macOS continues into strict staged checks plus required physical iPhone/Tesla fallback validation.
+
+## Part 12 — Live Azure Realtime Relay Completion (Completed on Linux side)
+Goal: close the remaining gap where `/realtime/relay` can create sessions/events but live `response.create` still needs true Azure-backed assistant output completion.
+
+### Why this phase exists
+1. Current relay architecture supports simulator completion and real tool-call execution.
+2. In live mode, `response.create` can remain pending unless explicit orchestration completes the response.
+3. Product goal requires Albert realtime turns to be backed by real Azure inference, not simulator-only completion behavior.
+
+### Part 12 execution todos
+- `part12-live-relay-response-orchestration` (done; wired live `onResponseRequested` hook to call Azure and return assistant output for relay completion)
+- `part12-live-relay-smoke-gate` (done; added `check:realtime-live-relay-smoke` + blocked (`exit 2`) semantics when Azure env is missing)
+- `part12-plan-sync` (done; synced this section and promotion gate behavior)
+
+### Part 12 implementation snapshot
+1. Backend now attempts real Azure relay completion for live `response.create` by calling `/openai/v1/responses` with relay conversation context and instructions.
+2. Relay service now accepts orchestration output from `onResponseRequested` and marks the pending response as `completed` (including assistant turn append) when output text is returned.
+3. Live promotion gate now includes realtime-live validation stage (`check:realtime-live-relay-smoke`) before simulator/device stages.
+
+### Validation snapshot
+- `npm run build`: passed.
+- `npm run check:realtime-relay-smoke`: passed (simulator deterministic flow).
+- `npm run check:product-flow-smoke`: passed.
+- `npm run check:realtime-live-relay-smoke`: blocked (`exit 2`) on this host due missing `AZURE_OPENAI_*` env (expected).
+- `npm run check:live-device-promotion`: blocked (`exit 2`) at realtime-live stage on this host/env (expected).
+
+## Part 13 — Hands-free Commute Invoke + Targeted Media Routing (Current)
+Goal: align active commute behavior with driving-safe invocation and explicit targeted playback semantics.
+
+### Part 13 goals (locked)
+1. After commute start, Albert should be usable hands-free (no touchscreen dependency to invoke Albert).
+2. During active commute mode, Albert invoke should come from left vehicle controls only.
+3. Albert media intents should support targeted playback:
+   - Spotify: specific song/track, artist, album, or playlist via URI/URL/query.
+   - YouTube: specific request resolution with explicit client handoff semantics.
+
+### Part 13 execution todos
+- `part13-left-control-only-albert` (done)
+- `part13-targeted-media-intents` (done)
+- `part13-plan-and-validation-sync` (done)
+
+### Implementation status snapshot (what is true now)
+1. **Hands-free Albert invoke path is active in now-playing flow.**
+   - The iOS now-playing UI states: “Hands-free mode is active. Use the left vehicle control to invoke Albert.”
+   - App-host binding routes left remote commands to Albert invoke while commute mode is active.
+2. **Left-control invoke is commute-mode scoped, not global.**
+   - When commute mode + reliable remap are true, left previous/skip-backward map to Albert (`leftControlRemap`).
+   - When commute mode is true but remap is unavailable/unreliable, fallback invoke path is used (`fallbackInvoke`) instead of skip-previous.
+   - When commute mode is false, left controls remain normal `skipPrevious` playback behavior.
+3. **Targeted Spotify playback is implemented in backend routing.**
+   - `intent.route` resolves targeted Spotify requests from explicit provider/content ids, Spotify URI/URL references, and normalized natural-language query input.
+   - Spotify search resolves and prioritizes playable targets across `track`, `playlist`, `album`, and `artist`; execution uses `uris` for tracks and `context_uri` for collection/artist playback.
+4. **Targeted YouTube requests return explicit handoff payloads.**
+   - Backend resolves YouTube targets from URL/content-id/query and returns `adapter: youtube-playback-handoff`.
+   - Response payload sets `handoff.required = true` with a direct message that backend adapter does not provide direct YouTube playback control.
+5. **Albert tool-call path uses the same intent router path.**
+   - Realtime relay `tool.call` for `intent.route` continues to flow through backend intent routing, so targeted media semantics apply to Albert-driven tool calls as well.
+
+### Not fully supported / explicit limits
+- Direct YouTube transport playback control is still **not** implemented server-side; client handoff is required.
+- iOS now-playing keeps manual playback controls (`Play`, `Pause`, `Next`, and “Play Request”) for local/manual operation; hands-free enforcement currently applies to **Albert invoke path**, not a full no-touch UI lockout.
+- Linux promotion remains prerequisite-only for live device validation; macOS + iPhone/Tesla checks are still required for final live promotion.
+
+### Validation snapshot for this Part 13 sync (Linux host)
+- `npm run build`: passed.
+- `npm run check:realtime-relay-smoke`: passed.
+- `npm run check:realtime-e2e-gate`: passed.
+- `npm run check:product-flow-smoke`: passed.
+- `npm run check:live-device-promotion`: blocked (`exit 2`) at realtime-live prerequisite due missing `AZURE_OPENAI_*` live env on this host (expected blocker semantics).
+
+## Part 14 — Saved-Article Voice Narration (Current)
+Goal: let Albert resolve “listen to \<saved article\>” requests without requiring explicit `articleUrl`, and trigger iOS TTS narration from realtime tool-call results.
+
+### Part 14 execution todos
+- `part14-saved-article-lookup-routing` (done)
+- `part14-realtime-article-tts-trigger` (done)
+- `part14-smoke-and-plan-sync` (done)
+
+### Implementation snapshot
+1. **Backend saved-article lookup path is now implemented for article intents.**
+   - `intent.route` for `article/read` or `article/summarize` no longer hard-requires `articleUrl`.
+   - When `articleUrl` is absent, backend now resolves against saved narration items from curation queue builds using:
+     - `articleId` exact match (when present),
+     - canonical URL match (when present),
+     - normalized utterance title query matching.
+   - Successful saved lookup routes through `adapter: saved-article-narration`.
+2. **Curation service now stores and exposes saved narration lookups.**
+   - Queue build records persist `articleNarrationItems` in-memory alongside queue/session state.
+   - New `resolveSavedArticleNarration(...)` lookup API prefers most recent queue builds and de-duplicates by article id.
+3. **iOS realtime session parsing now includes relay tool-call history.**
+   - `IOSRealtimeRelaySession` decodes `toolCalls` (with `routedIntent.payload`) from backend relay session responses.
+4. **iOS now triggers local TTS for saved-article narration tool results.**
+   - Shell state model consumes unhandled `toolCalls` where route/action is `article-narration/read`.
+   - When narration payload is present, app-host invokes `IOSTTSSynthesizer.speak(...)`.
+   - Duplicate playback is prevented by tracking handled tool-call ids.
+5. **Product-flow smoke now validates saved-article narration routing.**
+   - Added `/intents/route` article-read check using utterance-only saved lookup after queue build.
+
+### Validation snapshot for this Part 14 sync (Linux host)
+- `npm run build`: passed.
+- `npm run check:product-flow-smoke`: passed (includes saved-article narration lookup assertion).
+- `npm run check:realtime-relay-smoke`: passed.
+- `node scripts/validate-controls-smoke.cjs`: passed.
+
+### Remaining explicit limit
+- Left vehicle-control invoke still submits a fixed transcript string in app-host. End-to-end spoken title capture from in-cabin audio/ASR remains a separate requirement.

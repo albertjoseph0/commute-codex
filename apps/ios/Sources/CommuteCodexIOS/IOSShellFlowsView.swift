@@ -5,13 +5,25 @@ import SwiftUI
 public struct IOSShellFlowsView: View {
     @ObservedObject private var model: IOSShellStateModel
     private let connectOAuthProvider: ((IOSOAuthProvider) async throws -> Bool)?
+    private let captureLinkWithBackend: ((String, String) async throws -> Bool)?
+    private let startCommuteWithBackend: ((String) async throws -> Bool)?
+    private let routePlaybackCommand: ((IOSShellPlaybackCommand) async throws -> Bool)?
+    private let playSomethingSpecific: ((String) async throws -> Bool)?
 
     public init(
         model: IOSShellStateModel,
-        connectOAuthProvider: ((IOSOAuthProvider) async throws -> Bool)? = nil
+        connectOAuthProvider: ((IOSOAuthProvider) async throws -> Bool)? = nil,
+        captureLinkWithBackend: ((String, String) async throws -> Bool)? = nil,
+        startCommuteWithBackend: ((String) async throws -> Bool)? = nil,
+        routePlaybackCommand: ((IOSShellPlaybackCommand) async throws -> Bool)? = nil,
+        playSomethingSpecific: ((String) async throws -> Bool)? = nil
     ) {
         self.model = model
         self.connectOAuthProvider = connectOAuthProvider
+        self.captureLinkWithBackend = captureLinkWithBackend
+        self.startCommuteWithBackend = startCommuteWithBackend
+        self.routePlaybackCommand = routePlaybackCommand
+        self.playSomethingSpecific = playSomethingSpecific
     }
 
     public var body: some View {
@@ -50,8 +62,20 @@ public struct IOSShellFlowsView: View {
             case .addLinkCapture:
                 AddLinkCaptureFlowView(
                     onCaptureLink: { title, urlString in
-                        _ = model.captureLink(title: title, rawURL: urlString)
-                    }
+                        Task { @MainActor in
+                            if let captureLinkWithBackend {
+                                do {
+                                    _ = try await captureLinkWithBackend(title, urlString)
+                                } catch {
+                                    return
+                                }
+                            } else {
+                                _ = model.captureLink(title: title, rawURL: urlString)
+                            }
+                        }
+                    },
+                    isCaptureInProgress: model.addLinkCaptureInProgress,
+                    errorMessage: model.addLinkErrorMessage
                 )
             case .commuteStart:
                 CommuteStartFlowView(
@@ -61,14 +85,56 @@ public struct IOSShellFlowsView: View {
                         ? model.commuteStartBlockMessage
                         : IOSShellStateModel.commuteStartProviderRequiredMessage,
                     onStartCommute: { commuteName in
-                        _ = model.startCommute(named: commuteName)
+                        Task { @MainActor in
+                            if let startCommuteWithBackend {
+                                do {
+                                    _ = try await startCommuteWithBackend(commuteName)
+                                } catch {
+                                    return
+                                }
+                            } else {
+                                _ = model.startCommute(named: commuteName)
+                            }
+                        }
                     }
                 )
             case .nowPlaying:
                 NowPlayingFlowView(
                     nowPlayingTitle: model.nowPlayingTitle,
+                    queueSummary: model.queueSummary,
+                    sessionState: model.activeSessionState,
+                    playbackErrorMessage: model.playbackControlErrorMessage,
+                    isPlaybackInProgress: model.playbackControlInProgress,
+                    realtimeSessionSummary: model.realtimeSessionSummary,
+                    realtimeAssistantOutput: model.realtimeAssistantOutput,
+                    realtimeErrorMessage: model.realtimeErrorMessage,
+                    isRealtimeInProgress: model.realtimeInteractionInProgress,
                     onUpdateNowPlaying: { title in
                         _ = model.updateNowPlaying(title: title)
+                    },
+                    onPlaybackCommand: { command in
+                        Task { @MainActor in
+                            guard let routePlaybackCommand else {
+                                return
+                            }
+                            do {
+                                _ = try await routePlaybackCommand(command)
+                            } catch {
+                                return
+                            }
+                        }
+                    },
+                    onPlaySomethingSpecific: { request in
+                        Task { @MainActor in
+                            guard let playSomethingSpecific else {
+                                return
+                            }
+                            do {
+                                _ = try await playSomethingSpecific(request)
+                            } catch {
+                                return
+                            }
+                        }
                     },
                     onRestart: model.restart
                 )
@@ -181,6 +247,8 @@ private struct AccountLinkingFlowView: View {
 
 private struct AddLinkCaptureFlowView: View {
     let onCaptureLink: (String, String) -> Void
+    let isCaptureInProgress: Bool
+    let errorMessage: String?
 
     @State private var title = ""
     @State private var urlString = ""
@@ -192,16 +260,29 @@ private struct AddLinkCaptureFlowView: View {
                 .fontWeight(.semibold)
             TextField("Link title", text: $title)
                 .textFieldStyle(.roundedBorder)
+                .disabled(isCaptureInProgress)
             TextField("https://example.com/audio", text: $urlString)
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .keyboardType(.URL)
+                .disabled(isCaptureInProgress)
             Button("Capture Link") {
                 onCaptureLink(title, urlString)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(normalizedTitle == nil || normalizedURL == nil)
+            .disabled(normalizedTitle == nil || normalizedURL == nil || isCaptureInProgress)
+            if isCaptureInProgress {
+                Text("Extracting article content...")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+            }
         }
     }
 
@@ -255,10 +336,21 @@ private struct CommuteStartFlowView: View {
 
 private struct NowPlayingFlowView: View {
     let nowPlayingTitle: String?
+    let queueSummary: String?
+    let sessionState: String?
+    let playbackErrorMessage: String?
+    let isPlaybackInProgress: Bool
+    let realtimeSessionSummary: String?
+    let realtimeAssistantOutput: String?
+    let realtimeErrorMessage: String?
+    let isRealtimeInProgress: Bool
     let onUpdateNowPlaying: (String) -> Void
+    let onPlaybackCommand: (IOSShellPlaybackCommand) -> Void
+    let onPlaySomethingSpecific: (String) -> Void
     let onRestart: () -> Void
 
     @State private var updatedTitle = ""
+    @State private var specificRequest = ""
 
     var body: some View {
         VStack(spacing: 16) {
@@ -267,6 +359,81 @@ private struct NowPlayingFlowView: View {
                 .fontWeight(.semibold)
             Text(nowPlayingTitle ?? "Nothing selected")
                 .font(.headline)
+            if let queueSummary {
+                Text(queueSummary)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            if let sessionState {
+                Text("Session: \(sessionState)")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 12) {
+                Button("Play") {
+                    onPlaybackCommand(.play)
+                }
+                .buttonStyle(.bordered)
+                .disabled(isPlaybackInProgress)
+                Button("Pause") {
+                    onPlaybackCommand(.pause)
+                }
+                .buttonStyle(.bordered)
+                .disabled(isPlaybackInProgress)
+                Button("Next") {
+                    onPlaybackCommand(.next)
+                }
+                .buttonStyle(.bordered)
+                .disabled(isPlaybackInProgress)
+            }
+            TextField("Play something specific", text: $specificRequest)
+                .textFieldStyle(.roundedBorder)
+                .disabled(isPlaybackInProgress)
+            Button("Play Request") {
+                onPlaySomethingSpecific(specificRequest)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(specificRequest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isPlaybackInProgress)
+            if let playbackErrorMessage {
+                Text(playbackErrorMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Albert Realtime")
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                if let realtimeSessionSummary {
+                    Text(realtimeSessionSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Realtime session not connected.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text("Hands-free mode is active. Use the left vehicle control to invoke Albert.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if isRealtimeInProgress {
+                    Text("Albert is processing your input...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let realtimeAssistantOutput {
+                    Text(realtimeAssistantOutput)
+                        .font(.footnote)
+                }
+                if let realtimeErrorMessage {
+                    Text(realtimeErrorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.leading)
+                }
+            }
             TextField("Update title", text: $updatedTitle)
                 .textFieldStyle(.roundedBorder)
             Button("Update Now Playing") {

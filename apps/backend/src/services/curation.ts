@@ -13,6 +13,7 @@ import {
   type CommuteSessionTransitionResponse,
   type CommuteSessionTransitionTargetState,
   type CommuteSessionState,
+  type CurationArticleNarrationItem,
   type ContentItem,
   type DateKey,
   type TodayQueueBuildRequest,
@@ -34,6 +35,8 @@ type CurationServiceDependencies = {
 
 type QueueRecord = {
   queue: TodayQueueResponse;
+  articleNarrationItems: CurationArticleNarrationItem[];
+  builtAtMs: number;
 };
 
 const defaultDependencies: CurationServiceDependencies = {
@@ -46,6 +49,24 @@ const toDateKey = (value: Date): DateKey => value.toISOString().slice(0, 10) as 
 const toQueueStorageKey = (userId: string, dateKey: DateKey): string => `${userId}\u0000${dateKey}`;
 const sanitizeSessionSegment = (value: string): string => value.replace(/[^a-zA-Z0-9_-]+/gu, '-');
 const toSessionId = (userId: string, dateKey: DateKey): string => `session:${sanitizeSessionSegment(userId)}:${dateKey}`;
+const normalizeLookupText = (value: string | undefined): string | undefined => {
+  const normalized = value?.trim().toLowerCase();
+  return normalized && normalized.length > 0 ? normalized : undefined;
+};
+const normalizeLookupUrl = (value: string | undefined): string | undefined => {
+  const normalized = normalizeLookupText(value);
+  if (!normalized) {
+    return undefined;
+  }
+
+  try {
+    const parsed = new URL(normalized);
+    const normalizedPath = parsed.pathname.replace(/\/+$/u, '');
+    return `${parsed.origin}${normalizedPath}`;
+  } catch (_error) {
+    return normalized.replace(/\/+$/u, '');
+  }
+};
 
 const toPublishedAtMs = (item: Pick<ContentItem, 'publishedAt'>): number | null => {
   if (!item.publishedAt) {
@@ -255,6 +276,11 @@ const toArticlesSourceSummary = (articleCount: number): TodayQueueSourceSummary[
 export type CurationService = {
   buildTodayQueue: (request: TodayQueueBuildRequest) => Promise<TodayQueueResponse>;
   readTodayQueue: (request: TodayQueueReadQuery) => TodayQueueResponse;
+  resolveSavedArticleNarration: (request: {
+    articleId?: string;
+    articleUrl?: string;
+    query?: string;
+  }) => CurationArticleNarrationItem | undefined;
   transitionSession: (
     sessionId: string,
     request: CommuteSessionTransitionRequest
@@ -270,6 +296,64 @@ export const createCurationService = (
   };
   const queuesByStorageKey = new Map<string, QueueRecord>();
   const queueStorageKeyBySessionId = new Map<string, string>();
+
+  const resolveSavedArticleNarration: CurationService['resolveSavedArticleNarration'] = (request) => {
+    const normalizedArticleId = normalizeLookupText(request.articleId);
+    const normalizedArticleUrl = normalizeLookupUrl(request.articleUrl);
+    const normalizedQuery = normalizeLookupText(request.query)?.replace(/\barticles?\b/gu, '').trim() || undefined;
+    const records = [...queuesByStorageKey.values()].sort((left, right) => right.builtAtMs - left.builtAtMs);
+    const candidatesById = new Map<string, CurationArticleNarrationItem>();
+
+    for (const record of records) {
+      for (const articleNarrationItem of record.articleNarrationItems) {
+        const articleId = normalizeLookupText(articleNarrationItem.curationItem.id);
+        if (!articleId || candidatesById.has(articleId)) {
+          continue;
+        }
+        candidatesById.set(articleId, articleNarrationItem);
+      }
+    }
+
+    const candidates = [...candidatesById.values()];
+
+    if (normalizedArticleId) {
+      const byId = candidates.find((candidate) => normalizeLookupText(candidate.curationItem.id) === normalizedArticleId);
+      if (byId) {
+        return byId;
+      }
+    }
+
+    if (normalizedArticleUrl) {
+      const byUrl = candidates.find(
+        (candidate) => normalizeLookupUrl(candidate.curationItem.canonicalUrl) === normalizedArticleUrl
+      );
+      if (byUrl) {
+        return byUrl;
+      }
+    }
+
+    if (!normalizedQuery) {
+      return undefined;
+    }
+
+    const byExactTitle = candidates.find((candidate) => normalizeLookupText(candidate.curationItem.title) === normalizedQuery);
+    if (byExactTitle) {
+      return byExactTitle;
+    }
+
+    const byContainedTitle = candidates.find((candidate) => {
+      const title = normalizeLookupText(candidate.curationItem.title);
+      return Boolean(title && (title.includes(normalizedQuery) || normalizedQuery.includes(title)));
+    });
+    if (byContainedTitle) {
+      return byContainedTitle;
+    }
+
+    return candidates.find((candidate) => {
+      const canonicalUrl = normalizeLookupUrl(candidate.curationItem.canonicalUrl);
+      return Boolean(canonicalUrl && canonicalUrl.includes(normalizedQuery));
+    });
+  };
 
   const buildTodayQueue: CurationService['buildTodayQueue'] = async (request) => {
     const parsedRequest = TodayQueueBuildRequestSchema.parse(request);
@@ -366,7 +450,9 @@ export const createCurationService = (
     });
 
     queuesByStorageKey.set(queueStorageKey, {
-      queue: queueResponse
+      queue: queueResponse,
+      articleNarrationItems: parsedRequest.articleNarrationItems,
+      builtAtMs: now.getTime()
     });
     queueStorageKeyBySessionId.set(sessionId, queueStorageKey);
 
@@ -463,6 +549,7 @@ export const createCurationService = (
       session: transitionedSession
     });
     queuesByStorageKey.set(queueStorageKey, {
+      ...queueRecord,
       queue: nextQueueResponse
     });
 
@@ -482,6 +569,7 @@ export const createCurationService = (
   return {
     buildTodayQueue,
     readTodayQueue,
+    resolveSavedArticleNarration,
     transitionSession
   };
 };
