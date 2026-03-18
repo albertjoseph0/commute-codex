@@ -176,6 +176,52 @@ export const YouTubeContentResponseSchema = z
 
 export type YouTubeContentResponse = z.infer<typeof YouTubeContentResponseSchema>;
 
+export const YouTubeAuthUrlResponseSchema = z
+  .object({
+    authUrl: UrlStringSchema,
+    state: NonEmptyStringSchema,
+    redirectUri: UrlStringSchema,
+    scopes: z.array(NonEmptyStringSchema),
+    generatedAt: IsoDateStringSchema
+  })
+  .strict();
+
+export type YouTubeAuthUrlResponse = z.infer<typeof YouTubeAuthUrlResponseSchema>;
+
+export const YouTubeAuthCallbackQuerySchema = z
+  .object({
+    code: NonEmptyStringSchema.optional(),
+    state: NonEmptyStringSchema.optional(),
+    error: NonEmptyStringSchema.optional(),
+    error_description: NonEmptyStringSchema.optional()
+  })
+  .strict();
+
+export type YouTubeAuthCallbackQuery = z.infer<typeof YouTubeAuthCallbackQuerySchema>;
+
+export const YouTubeAuthCallbackResponseSchema = z
+  .object({
+    status: z.literal('connected'),
+    connectedAt: IsoDateStringSchema,
+    expiresAt: IsoDateStringSchema,
+    scopes: z.array(NonEmptyStringSchema)
+  })
+  .strict();
+
+export type YouTubeAuthCallbackResponse = z.infer<typeof YouTubeAuthCallbackResponseSchema>;
+
+export const YouTubeTokenExchangeResponseSchema = z
+  .object({
+    access_token: NonEmptyStringSchema,
+    token_type: NonEmptyStringSchema,
+    scope: z.string().optional(),
+    expires_in: z.number().int().positive(),
+    refresh_token: NonEmptyStringSchema.optional()
+  })
+  .passthrough();
+
+export type YouTubeTokenExchangeResponse = z.infer<typeof YouTubeTokenExchangeResponseSchema>;
+
 export const SpotifyAudioContentItemSchema = AudioContentItemSchema.extend({
   provider: z.literal('spotify'),
   externalId: NonEmptyStringSchema

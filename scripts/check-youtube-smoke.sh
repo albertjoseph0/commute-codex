@@ -12,14 +12,15 @@ PORT="${BACKEND_PORT:-8787}"
 BASE_URL="${BACKEND_BASE_URL:-http://127.0.0.1:${PORT}}"
 AUTH_TOKEN="${BACKEND_AUTH_TOKEN:-${JWT_SIGNING_SECRET:-dev-jwt-signing-secret}}"
 LOG_FILE="$(mktemp -t commute-youtube-backend-log.XXXXXX)"
-RESP_FILE="$(mktemp -t commute-youtube-response.XXXXXX)"
+CONTENT_RESP_FILE="$(mktemp -t commute-youtube-content-response.XXXXXX)"
+AUTH_RESP_FILE="$(mktemp -t commute-youtube-auth-url-response.XXXXXX)"
 
 cleanup() {
   if [[ -n "${BACKEND_PID:-}" ]] && kill -0 "$BACKEND_PID" >/dev/null 2>&1; then
     kill "$BACKEND_PID" >/dev/null 2>&1 || true
     wait "$BACKEND_PID" >/dev/null 2>&1 || true
   fi
-  rm -f "$LOG_FILE" "$RESP_FILE"
+  rm -f "$LOG_FILE" "$CONTENT_RESP_FILE" "$AUTH_RESP_FILE"
 }
 trap cleanup EXIT
 
@@ -44,6 +45,23 @@ fi
 
 request_status() {
   local method="$1"
+  local url="$2"
+  local response_file="$3"
+  local status
+  if status=$(
+    curl --silent --show-error --output "$response_file" --write-out '%{http_code}' \
+      -X "$method" \
+      -H "authorization: Bearer ${AUTH_TOKEN}" \
+      "$url"
+  ); then
+    echo "$status"
+  else
+    echo "000"
+  fi
+}
+
+request_content_status() {
+  local method="$1"
   local response_file="$2"
   local status
   if status=$(
@@ -61,10 +79,13 @@ request_status() {
   fi
 }
 
-YOUTUBE_STATUS="$(request_status GET "$RESP_FILE")"
+YOUTUBE_CONTENT_STATUS="$(request_content_status GET "$CONTENT_RESP_FILE")"
+YOUTUBE_AUTH_STATUS="$(request_status GET "$BASE_URL/youtube/auth/url" "$AUTH_RESP_FILE")"
 
 set +e
-node scripts/validate-youtube-smoke.cjs "$YOUTUBE_STATUS" "$RESP_FILE"
+node scripts/validate-youtube-smoke.cjs \
+  "$YOUTUBE_CONTENT_STATUS" "$CONTENT_RESP_FILE" \
+  "$YOUTUBE_AUTH_STATUS" "$AUTH_RESP_FILE"
 VALIDATION_EXIT=$?
 set -e
 
@@ -81,5 +102,7 @@ fi
 echo "YouTube smoke check failed. Backend log:"
 cat "$LOG_FILE"
 echo "YouTube response payload:"
-cat "$RESP_FILE"
+cat "$CONTENT_RESP_FILE"
+echo "YouTube auth URL payload:"
+cat "$AUTH_RESP_FILE"
 exit 1

@@ -38,6 +38,16 @@ public protocol IOSBackendURLSessioning {
 @available(macOS 12.0, iOS 15.0, *)
 extension URLSession: IOSBackendURLSessioning {}
 
+@available(macOS 12.0, iOS 15.0, *)
+public protocol IOSOAuthAuthorizationURLProviding {
+    func fetchOAuthAuthorizationURL(for provider: IOSOAuthProvider) async throws -> URL
+}
+
+@available(macOS 12.0, iOS 15.0, *)
+public protocol IOSOAuthCallbackCompleting {
+    func completeOAuthCallback(_ callback: IOSOAuthCallback) async throws
+}
+
 public struct IOSRealtimeClientSecretRequest: Encodable, Equatable {
     public let transport: String
     public let modalities: [String]
@@ -75,6 +85,21 @@ public struct IOSRealtimeClientSecretResponse: Decodable, Equatable {
     public let issuedAt: String
     public let session: Session
     public let clientSecret: ClientSecret
+}
+
+public struct IOSOAuthAuthorizationURLResponse: Decodable, Equatable {
+    public let authUrl: String
+    public let state: String
+    public let redirectUri: String
+    public let scopes: [String]
+    public let generatedAt: String
+}
+
+public struct IOSOAuthCallbackCompletionResponse: Decodable, Equatable {
+    public let status: String
+    public let connectedAt: String
+    public let expiresAt: String?
+    public let scopes: [String]
 }
 
 public struct IOSYouTubeQuery: Encodable, Equatable {
@@ -228,6 +253,39 @@ public final class IOSBackendClient {
         try await request(path: "/health", method: "GET", queryItems: [], body: Optional<NoRequestBody>.none)
     }
 
+    public func fetchOAuthAuthorizationURL(for provider: IOSOAuthProvider) async throws -> URL {
+        let response: IOSOAuthAuthorizationURLResponse = try await request(
+            path: provider.authURLPath,
+            method: "GET",
+            queryItems: [],
+            body: Optional<NoRequestBody>.none
+        )
+        guard let url = URL(string: response.authUrl), url.scheme != nil else {
+            throw IOSBackendClientError.invalidURL(response.authUrl)
+        }
+        return url
+    }
+
+    public func completeOAuthCallback(_ callback: IOSOAuthCallback) async throws {
+        var queryItems: [URLQueryItem] = []
+        if let code = callback.code {
+            queryItems.append(URLQueryItem(name: "code", value: code))
+        }
+        if let state = callback.state {
+            queryItems.append(URLQueryItem(name: "state", value: state))
+        }
+        if let error = callback.error {
+            queryItems.append(URLQueryItem(name: "error", value: error))
+        }
+
+        _ = try await request(
+            path: callback.provider.callbackPath,
+            method: "GET",
+            queryItems: queryItems,
+            body: Optional<NoRequestBody>.none
+        ) as IOSOAuthCallbackCompletionResponse
+    }
+
     public func createRealtimeClientSecret(
         request: IOSRealtimeClientSecretRequest
     ) async throws -> IOSRealtimeClientSecretResponse {
@@ -295,6 +353,9 @@ public final class IOSBackendClient {
         throw IOSBackendClientError.server(statusCode: httpResponse.statusCode, payload: payload)
     }
 }
+
+@available(macOS 12.0, iOS 15.0, *)
+extension IOSBackendClient: IOSOAuthAuthorizationURLProviding, IOSOAuthCallbackCompleting {}
 
 public struct IOSHealthResponse: Decodable, Equatable {
     public let status: String

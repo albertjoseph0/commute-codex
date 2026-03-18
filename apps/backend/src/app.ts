@@ -8,6 +8,7 @@ import {
   TodayQueueBuildRequestSchema,
   TodayQueueReadQuerySchema,
   VoiceIntentSchema,
+  YouTubeAuthCallbackQuerySchema,
   YouTubeContentQuerySchema,
   type ArticleExtractionResult,
   type CommuteSessionTransitionResponse,
@@ -19,6 +20,8 @@ import {
   type SpotifyPlaybackResponse,
   type SpotifyTokenRefreshResponse,
   type TodayQueueResponse,
+  type YouTubeAuthCallbackResponse,
+  type YouTubeAuthUrlResponse,
   type YouTubeContentResponse
 } from '@commute/contracts';
 import { ZodError } from 'zod';
@@ -43,9 +46,13 @@ import {
   verifySpotifyClientCredentials
 } from './services/spotify';
 import {
+  YouTubeAuthCallbackError,
+  YouTubeAuthStateError,
   YouTubeConfigurationError,
   YouTubeRequestError,
-  fetchYouTubeContent
+  createYouTubeAuthorizationUrl,
+  fetchYouTubeContent,
+  handleYouTubeCallback
 } from './services/youtube';
 import {
   CommuteSessionNotFoundError,
@@ -100,6 +107,10 @@ const isPublicRoute = (req: Request): boolean => {
   }
 
   if (req.method === 'GET' && (req.path === '/spotify/callback' || req.path === '/auth/spotify/callback')) {
+    return true;
+  }
+
+  if (req.method === 'GET' && (req.path === '/youtube/callback' || req.path === '/auth/youtube/callback')) {
     return true;
   }
 
@@ -239,6 +250,15 @@ const handleYouTubeRouteError = (error: unknown, res: Response, context: RouteEr
       buildErrorPayload(context.requestId, {
         error: error.message,
         reason: 'youtube-not-configured'
+      })
+    );
+  }
+
+  if (error instanceof YouTubeAuthStateError || error instanceof YouTubeAuthCallbackError) {
+    logRouteError(error, context, 'youtube-auth-validation');
+    return res.status(400).json(
+      buildErrorPayload(context.requestId, {
+        error: error.message
       })
     );
   }
@@ -427,7 +447,12 @@ const handleIntentRouteError = (error: unknown, res: Response, context: RouteErr
     return handleArticleRouteError(error, res, context);
   }
 
-  if (error instanceof YouTubeConfigurationError || error instanceof YouTubeRequestError) {
+  if (
+    error instanceof YouTubeConfigurationError ||
+    error instanceof YouTubeAuthStateError ||
+    error instanceof YouTubeAuthCallbackError ||
+    error instanceof YouTubeRequestError
+  ) {
     return handleYouTubeRouteError(error, res, context);
   }
 
@@ -731,6 +756,75 @@ export const createApp = (options: CreateAppOptions = {}) => {
         requestId
       });
     }
+  });
+
+  app.get('/youtube/auth/url', (_req, res) => {
+    const requestId = getRequestId(res);
+    try {
+      const payload: YouTubeAuthUrlResponse = createYouTubeAuthorizationUrl();
+      logEvent('youtube.auth-url.completed', {
+        requestId,
+        scopesCount: payload.scopes.length
+      });
+      return res.status(200).json(payload);
+    } catch (error) {
+      return handleYouTubeRouteError(error, res, {
+        route: '/youtube/auth/url',
+        requestId
+      });
+    }
+  });
+
+  const handleYouTubeCallbackRequest = async (
+    req: Request,
+    res: Response,
+    route: '/youtube/callback' | '/auth/youtube/callback'
+  ) => {
+    const requestId = getRequestId(res);
+    const callbackQuery = YouTubeAuthCallbackQuerySchema.safeParse({
+      code: normalizeQueryValue(req.query.code),
+      state: normalizeQueryValue(req.query.state),
+      error: normalizeQueryValue(req.query.error),
+      error_description: normalizeQueryValue(req.query.error_description)
+    });
+    if (!callbackQuery.success) {
+      logEvent(
+        'youtube.callback.validation-failed',
+        {
+          requestId,
+          issueCount: callbackQuery.error.issues.length
+        },
+        'warn'
+      );
+      return res.status(400).json(
+        buildErrorPayload(requestId, {
+          error: 'Invalid YouTube callback query parameters.',
+          issues: callbackQuery.error.issues
+        })
+      );
+    }
+
+    try {
+      const payload: YouTubeAuthCallbackResponse = await handleYouTubeCallback(callbackQuery.data);
+      logEvent('youtube.callback.completed', {
+        requestId,
+        status: payload.status
+      });
+      return res.status(200).json(payload);
+    } catch (error) {
+      return handleYouTubeRouteError(error, res, {
+        route,
+        requestId
+      });
+    }
+  };
+
+  app.get('/youtube/callback', async (req, res) => {
+    return handleYouTubeCallbackRequest(req, res, '/youtube/callback');
+  });
+
+  app.get('/auth/youtube/callback', async (req, res) => {
+    return handleYouTubeCallbackRequest(req, res, '/auth/youtube/callback');
   });
 
   app.get('/spotify/auth/url', (_req, res) => {

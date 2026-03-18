@@ -4,9 +4,14 @@ import SwiftUI
 @MainActor
 public struct IOSShellFlowsView: View {
     @ObservedObject private var model: IOSShellStateModel
+    private let connectOAuthProvider: ((IOSOAuthProvider) async throws -> Bool)?
 
-    public init(model: IOSShellStateModel) {
+    public init(
+        model: IOSShellStateModel,
+        connectOAuthProvider: ((IOSOAuthProvider) async throws -> Bool)? = nil
+    ) {
         self.model = model
+        self.connectOAuthProvider = connectOAuthProvider
     }
 
     public var body: some View {
@@ -16,9 +21,30 @@ public struct IOSShellFlowsView: View {
                 OnboardingFlowView(onContinue: model.completeOnboarding)
             case .accountLinking:
                 AccountLinkingFlowView(
+                    providerStatuses: model.oauthProviderStatuses,
                     linkedAccountName: model.linkedAccountName,
-                    onLinkAccount: { accountName in
-                        _ = model.linkAccount(named: accountName)
+                    onConnectProvider: { provider in
+                        Task { @MainActor in
+                            guard let connectOAuthProvider else {
+                                model.setOAuthProviderError(
+                                    provider,
+                                    message: "OAuth session is unavailable. Configure backend access to connect accounts."
+                                )
+                                return
+                            }
+
+                            do {
+                                _ = try await connectOAuthProvider(provider)
+                            } catch {
+                                if case .error = model.oauthProviderStatuses[provider] {
+                                    return
+                                }
+                                model.setOAuthProviderError(
+                                    provider,
+                                    message: "Unable to connect \(provider.displayName). Please try again."
+                                )
+                            }
+                        }
                     }
                 )
             case .addLinkCapture:
@@ -30,6 +56,10 @@ public struct IOSShellFlowsView: View {
             case .commuteStart:
                 CommuteStartFlowView(
                     activeCommuteName: model.activeCommuteName,
+                    canStartCommute: model.hasLinkedProvider,
+                    blockedMessage: model.hasLinkedProvider
+                        ? model.commuteStartBlockMessage
+                        : IOSShellStateModel.commuteStartProviderRequiredMessage,
                     onStartCommute: { commuteName in
                         _ = model.startCommute(named: commuteName)
                     }
@@ -67,24 +97,41 @@ private struct OnboardingFlowView: View {
 }
 
 private struct AccountLinkingFlowView: View {
+    let providerStatuses: [IOSOAuthProvider: IOSOAuthProviderLinkStatus]
     let linkedAccountName: String?
-    let onLinkAccount: (String) -> Void
-
-    @State private var accountName = ""
+    let onConnectProvider: (IOSOAuthProvider) -> Void
 
     var body: some View {
         VStack(spacing: 16) {
             Text("Link your account")
                 .font(.title3)
                 .fontWeight(.semibold)
-            TextField("Account name", text: $accountName)
-                .textFieldStyle(.roundedBorder)
-                .autocorrectionDisabled()
-            Button("Link Account") {
-                onLinkAccount(accountName)
+            Text("Connect Spotify and/or YouTube to continue.")
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            ForEach(IOSOAuthProvider.allCases, id: \.self) { provider in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(provider.displayName)
+                            .fontWeight(.medium)
+                        Spacer()
+                        Text(statusLabel(for: provider))
+                            .font(.footnote)
+                            .foregroundStyle(statusColor(for: provider))
+                    }
+                    Button("Connect \(provider.displayName)") {
+                        onConnectProvider(provider)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isConnectButtonDisabled(for: provider))
+
+                    if case let .error(message) = providerStatuses[provider] ?? .notLinked {
+                        Text(message)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(normalizedAccountName == nil)
             if let linkedAccountName {
                 Text("Linked: \(linkedAccountName)")
                     .font(.footnote)
@@ -93,8 +140,42 @@ private struct AccountLinkingFlowView: View {
         }
     }
 
-    private var normalizedAccountName: String? {
-        accountName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : accountName
+    private func isConnectButtonDisabled(for provider: IOSOAuthProvider) -> Bool {
+        if case .inProgress = providerStatuses[provider] ?? .notLinked {
+            return true
+        }
+        return providerStatuses.values.contains { status in
+            if case .inProgress = status {
+                return true
+            }
+            return false
+        }
+    }
+
+    private func statusLabel(for provider: IOSOAuthProvider) -> String {
+        switch providerStatuses[provider] ?? .notLinked {
+        case .notLinked:
+            return "Not linked"
+        case .linked:
+            return "Linked"
+        case .inProgress:
+            return "In progress"
+        case .error:
+            return "Error"
+        }
+    }
+
+    private func statusColor(for provider: IOSOAuthProvider) -> Color {
+        switch providerStatuses[provider] ?? .notLinked {
+        case .notLinked:
+            return .secondary
+        case .linked:
+            return .green
+        case .inProgress:
+            return .orange
+        case .error:
+            return .red
+        }
     }
 }
 
@@ -135,6 +216,8 @@ private struct AddLinkCaptureFlowView: View {
 
 private struct CommuteStartFlowView: View {
     let activeCommuteName: String?
+    let canStartCommute: Bool
+    let blockedMessage: String?
     let onStartCommute: (String) -> Void
 
     @State private var commuteName = ""
@@ -150,7 +233,13 @@ private struct CommuteStartFlowView: View {
                 onStartCommute(commuteName)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(normalizedCommuteName == nil)
+            .disabled(normalizedCommuteName == nil || !canStartCommute)
+            if let blockedMessage {
+                Text(blockedMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+            }
             if let activeCommuteName {
                 Text("Current commute: \(activeCommuteName)")
                     .font(.footnote)

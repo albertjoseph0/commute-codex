@@ -24,6 +24,43 @@ const OptionalEnvStringSchema = z.preprocess((value) => {
   return trimmed.length > 0 ? trimmed : undefined;
 }, z.string().min(1).optional());
 
+const parseBooleanEnvValue = (value: unknown): unknown => {
+  if (typeof value === 'boolean') {
+    return value;
+  }
+
+  if (typeof value === 'number') {
+    if (value === 1) {
+      return true;
+    }
+    if (value === 0) {
+      return false;
+    }
+    return value;
+  }
+
+  if (typeof value !== 'string') {
+    return value;
+  }
+
+  const normalized = value.trim().toLowerCase();
+  if (normalized.length === 0) {
+    return false;
+  }
+
+  if (['1', 'true', 'yes', 'on'].includes(normalized)) {
+    return true;
+  }
+
+  if (['0', 'false', 'no', 'off'].includes(normalized)) {
+    return false;
+  }
+
+  return value;
+};
+
+const BooleanEnvSchema = z.preprocess(parseBooleanEnvValue, z.boolean());
+
 const parseListEnv = (value: string | undefined, fallback: string[]): string[] => {
   if (!value) {
     return fallback;
@@ -41,7 +78,7 @@ const defaultYouTubeScopes = ['https://www.googleapis.com/auth/youtube.readonly'
 
 const EnvSchema = z.object({
   APP_ENV: z.string().default('development'),
-  SIMULATOR_MODE: z.coerce.boolean().default(false),
+  SIMULATOR_MODE: BooleanEnvSchema.default(false),
   BACKEND_HOST: z.string().default('127.0.0.1'),
   BACKEND_PORT: z.coerce.number().int().min(1).max(65535).default(8787),
   BACKEND_AUTH_TOKEN: OptionalEnvStringSchema,
@@ -69,7 +106,7 @@ const EnvSchema = z.object({
   ARTICLE_MAX_CHARS: z.coerce.number().int().min(1_000).max(500_000).default(25_000),
   ARTICLE_CHUNK_TARGET_CHARS: z.coerce.number().int().min(250).max(10_000).default(1_200),
   ARTICLE_MAX_CHUNKS: z.coerce.number().int().min(1).max(500).default(40),
-  ARTICLE_ALLOW_PRIVATE_NETWORK: z.coerce.boolean().default(false)
+  ARTICLE_ALLOW_PRIVATE_NETWORK: BooleanEnvSchema.default(false)
 });
 
 const parsed = EnvSchema.parse(process.env);

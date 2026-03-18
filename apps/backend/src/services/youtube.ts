@@ -1,19 +1,31 @@
+import crypto from 'node:crypto';
 import {
+  YouTubeAuthCallbackResponseSchema,
+  YouTubeAuthUrlResponseSchema,
   YouTubeContentResponseSchema,
+  YouTubeTokenExchangeResponseSchema,
   YouTubeVideoContentItemSchema,
+  type YouTubeAuthCallbackQuery,
+  type YouTubeAuthCallbackResponse,
+  type YouTubeAuthUrlResponse,
   type YouTubeContentQuery,
   type YouTubeContentResponse,
+  type YouTubeTokenExchangeResponse,
   type YouTubeVideoContentItem
 } from '@commute/contracts';
 import { z } from 'zod';
 import { env } from '../config/env';
-import { logEvent, toPublicErrorMessage } from '../observability';
+import { logEvent, toPrivacySafeId, toPublicErrorMessage } from '../observability';
 import { UpstreamFetchError, fetchWithTimeoutAndRetry } from '../upstream-fetch';
 
 const YOUTUBE_API_BASE_URL = 'https://www.googleapis.com/youtube/v3';
 const YOUTUBE_WATCH_BASE_URL = 'https://www.youtube.com/watch';
+const YOUTUBE_OAUTH_AUTHORIZE_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
+const YOUTUBE_OAUTH_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 const YOUTUBE_PROVIDER = 'youtube';
 const YOUTUBE_SIMULATOR_SOURCE = 'search';
+const AUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const SIMULATOR_SCOPE = 'https://www.googleapis.com/auth/youtube.readonly';
 
 const simulatorYouTubeItems = [
   {
@@ -48,12 +60,31 @@ const simulatorYouTubeItems = [
   }
 ] as const;
 
-type YouTubeConfig = {
+type YouTubeDataConfig = {
   apiKey: string;
-  scopes: string[];
-  clientId?: string;
+};
+
+type YouTubeOAuthClientType = 'web' | 'ios-pkce';
+
+type YouTubeOAuthConfig = {
+  clientId: string;
   clientSecret?: string;
-  redirectUri?: string;
+  redirectUri: string;
+  scopes: string[];
+  clientType: YouTubeOAuthClientType;
+  usePkce: boolean;
+};
+
+type PendingAuthorization = {
+  createdAtMs: number;
+  codeVerifier?: string;
+};
+
+type StoredUserTokenState = {
+  accessToken?: string;
+  refreshToken?: string;
+  expiresAtMs?: number;
+  scopes: string[];
 };
 
 const YouTubeThumbnailSchema = z
@@ -138,6 +169,20 @@ export class YouTubeConfigurationError extends Error {
   }
 }
 
+export class YouTubeAuthStateError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'YouTubeAuthStateError';
+  }
+}
+
+export class YouTubeAuthCallbackError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'YouTubeAuthCallbackError';
+  }
+}
+
 export class YouTubeRequestError extends Error {
   statusCode: number;
   upstreamStatus: number;
@@ -152,26 +197,179 @@ export class YouTubeRequestError extends Error {
   }
 }
 
-const getYouTubeConfig = (): YouTubeConfig => {
-  const { apiKey, clientId, clientSecret, redirectUri, scopes } = env.youtube;
+const pendingAuthorizations = new Map<string, PendingAuthorization>();
+const userTokenState: StoredUserTokenState = {
+  scopes: []
+};
+
+const parseScopes = (scope: string | undefined): string[] => {
+  if (!scope) {
+    return [];
+  }
+
+  return scope
+    .split(' ')
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0);
+};
+
+const ensureSimulatorUserTokens = () => {
+  userTokenState.refreshToken = 'simulator-refresh-token';
+  userTokenState.accessToken = `simulator-access-${Math.random().toString(36).slice(2, 14)}`;
+  userTokenState.expiresAtMs = Date.now() + 60 * 60 * 1000;
+  userTokenState.scopes = parseScopes(SIMULATOR_SCOPE);
+};
+
+const cleanupExpiredPendingAuthorizations = (): void => {
+  const now = Date.now();
+  for (const [state, pending] of pendingAuthorizations.entries()) {
+    if (now - pending.createdAtMs > AUTH_STATE_TTL_MS) {
+      pendingAuthorizations.delete(state);
+    }
+  }
+};
+
+const toBase64Url = (input: Buffer): string =>
+  input
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+
+const createOAuthState = (): string => toBase64Url(crypto.randomBytes(32));
+const createPkceCodeVerifier = (): string => toBase64Url(crypto.randomBytes(64));
+const createPkceCodeChallenge = (codeVerifier: string): string =>
+  toBase64Url(crypto.createHash('sha256').update(codeVerifier).digest());
+
+const GOOGLE_CLIENT_ID_SUFFIX = '.apps.googleusercontent.com';
+const GOOGLE_IOS_REDIRECT_ROUTE = ['oauth2redirect', 'google'] as const;
+
+const tokenExpiryIso = (expiresAtMs: number | undefined): string => {
+  if (!expiresAtMs) {
+    return new Date().toISOString();
+  }
+
+  return new Date(expiresAtMs).toISOString();
+};
+
+const getYouTubeDataConfig = (): YouTubeDataConfig => {
+  const { apiKey } = env.youtube;
   if (!apiKey) {
     throw new YouTubeConfigurationError('YouTube is not configured. Set YOUTUBE_API_KEY.');
   }
 
-  const hasAnyOAuthConfig = Boolean(clientId || clientSecret || redirectUri);
-  const hasFullOAuthConfig = Boolean(clientId && clientSecret && redirectUri);
-  if (hasAnyOAuthConfig && !hasFullOAuthConfig) {
+  return {
+    apiKey
+  };
+};
+
+const callbackRouteComponents = (uri: URL): string[] => {
+  const components: string[] = [];
+  if (uri.host) {
+    const normalizedHost = uri.host.trim().toLowerCase();
+    if (normalizedHost.length > 0) {
+      components.push(normalizedHost);
+    }
+  }
+  components.push(
+    ...uri.pathname
+      .split('/')
+      .map((segment) => segment.trim().toLowerCase())
+      .filter((segment) => segment.length > 0)
+  );
+  return components;
+};
+
+const normalizeUriScheme = (uri: URL): string => uri.protocol.replace(/:$/u, '').toLowerCase();
+
+const hasGoogleIosCallbackRoute = (uri: URL): boolean => {
+  const routeComponents = callbackRouteComponents(uri);
+  return (
+    routeComponents.length >= 2 &&
+    routeComponents[0] === GOOGLE_IOS_REDIRECT_ROUTE[0] &&
+    routeComponents[1] === GOOGLE_IOS_REDIRECT_ROUTE[1]
+  );
+};
+
+const expectedGoogleIosScheme = (clientId: string): string | undefined => {
+  if (!clientId.endsWith(GOOGLE_CLIENT_ID_SUFFIX)) {
+    return undefined;
+  }
+  const clientPrefix = clientId.slice(0, -GOOGLE_CLIENT_ID_SUFFIX.length).trim();
+  if (clientPrefix.length === 0) {
+    return undefined;
+  }
+  return `com.googleusercontent.apps.${clientPrefix}`.toLowerCase();
+};
+
+const isHttpRedirectUri = (uri: URL): boolean => uri.protocol === 'http:' || uri.protocol === 'https:';
+
+const getYouTubeOAuthConfig = (): YouTubeOAuthConfig => {
+  const { clientId, clientSecret, redirectUri, scopes } = env.youtube;
+  if (!clientId && !clientSecret && !redirectUri) {
     throw new YouTubeConfigurationError(
-      'Google OAuth is partially configured. Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and GOOGLE_REDIRECT_URI together.'
+      'YouTube OAuth is not configured. Set GOOGLE_CLIENT_ID and GOOGLE_REDIRECT_URI.'
+    );
+  }
+
+  if (!clientId || !redirectUri) {
+    throw new YouTubeConfigurationError(
+      'Google OAuth is partially configured. Set GOOGLE_CLIENT_ID and GOOGLE_REDIRECT_URI together.'
+    );
+  }
+
+  let parsedRedirectUri: URL;
+  try {
+    parsedRedirectUri = new URL(redirectUri);
+  } catch (_error) {
+    throw new YouTubeConfigurationError(
+      'GOOGLE_REDIRECT_URI must be a valid URI. For iOS OAuth clients use com.googleusercontent.apps.<client-id-prefix>:/oauth2redirect/google.'
+    );
+  }
+
+  if (isHttpRedirectUri(parsedRedirectUri)) {
+    if (!clientSecret) {
+      throw new YouTubeConfigurationError(
+        'Google OAuth redirect URIs using http(s) require GOOGLE_CLIENT_SECRET. For iOS, use a reverse-client-id redirect URI instead.'
+      );
+    }
+
+    return {
+      clientId,
+      clientSecret,
+      redirectUri,
+      scopes,
+      clientType: 'web',
+      usePkce: false
+    };
+  }
+
+  const expectedScheme = expectedGoogleIosScheme(clientId);
+  if (!expectedScheme) {
+    throw new YouTubeConfigurationError(
+      'GOOGLE_CLIENT_ID must be an iOS OAuth client ID ending with .apps.googleusercontent.com when using custom-scheme redirect URIs.'
+    );
+  }
+
+  const redirectScheme = normalizeUriScheme(parsedRedirectUri);
+  if (redirectScheme !== expectedScheme) {
+    throw new YouTubeConfigurationError(
+      `GOOGLE_REDIRECT_URI must use the reverse client ID scheme ${expectedScheme}:/oauth2redirect/google for iOS OAuth clients.`
+    );
+  }
+
+  if (!hasGoogleIosCallbackRoute(parsedRedirectUri)) {
+    throw new YouTubeConfigurationError(
+      'GOOGLE_REDIRECT_URI must route to /oauth2redirect/google for iOS OAuth clients.'
     );
   }
 
   return {
-    apiKey,
     clientId,
-    clientSecret,
     redirectUri,
-    scopes
+    scopes,
+    clientType: 'ios-pkce',
+    usePkce: true
   };
 };
 
@@ -218,7 +416,7 @@ const requestYouTubeJson = async (
   endpointPath: string,
   params: Record<string, string | number | undefined>
 ): Promise<unknown> => {
-  const config = getYouTubeConfig();
+  const config = getYouTubeDataConfig();
   const operation = endpointPath.replace(/^\//u, '') || 'unknown-endpoint';
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -280,6 +478,133 @@ const requestYouTubeJson = async (
   }
 
   return parseYouTubeJson(rawBody);
+};
+
+const parseYouTubeTokenError = (rawBody: string): { message: string; reason: string } => {
+  if (!rawBody) {
+    return {
+      message: 'No response body',
+      reason: 'empty-response'
+    };
+  }
+
+  try {
+    const parsed = z
+      .object({
+        error: z.string().optional(),
+        error_description: z.string().optional()
+      })
+      .passthrough()
+      .parse(parseYouTubeJson(rawBody));
+    return {
+      message: parsed.error_description ?? parsed.error ?? rawBody.slice(0, 300),
+      reason: parsed.error ?? 'youtube-token-request-failed'
+    };
+  } catch (_error) {
+    return {
+      message: rawBody.slice(0, 300),
+      reason: 'youtube-token-request-failed'
+    };
+  }
+};
+
+const buildYouTubeAuthFailureMessage = (
+  errorCode: string,
+  errorDescription: string | undefined
+): string => {
+  const normalizedDescription = errorDescription?.trim();
+  const descriptionSuffix = normalizedDescription ? `: ${normalizedDescription}` : '';
+  const normalizedContext = `${errorCode} ${normalizedDescription ?? ''}`.toLowerCase();
+
+  if (normalizedContext.includes('oauth 2.0 policy') || normalizedContext.includes('access blocked')) {
+    return `YouTube authorization failed (${errorCode})${descriptionSuffix}. Verify your Google OAuth consent screen is complete, add this Google account as a test user while the app is in Testing, and enable YouTube Data API v3 in the same project.`;
+  }
+
+  if (normalizedContext.includes('redirect_uri')) {
+    return `YouTube authorization failed (${errorCode})${descriptionSuffix}. GOOGLE_REDIRECT_URI must be your iOS reverse client ID redirect URI (com.googleusercontent.apps.<client-id-prefix>:/oauth2redirect/google).`;
+  }
+
+  return `YouTube authorization failed (${errorCode})${descriptionSuffix}`;
+};
+
+const requestYouTubeToken = async (body: URLSearchParams): Promise<YouTubeTokenExchangeResponse> => {
+  const config = getYouTubeOAuthConfig();
+  body.set('client_id', config.clientId);
+  if (config.clientSecret) {
+    body.set('client_secret', config.clientSecret);
+  }
+
+  const grantType = body.get('grant_type') ?? 'unknown';
+  logEvent('provider.request.start', {
+    provider: YOUTUBE_PROVIDER,
+    operation: 'token',
+    grantType,
+    oauthClientType: config.clientType,
+    pkceEnabled: config.usePkce
+  });
+
+  let response: Response;
+  try {
+    response = await fetchWithTimeoutAndRetry(
+      YOUTUBE_OAUTH_TOKEN_ENDPOINT,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          accept: 'application/json'
+        },
+        body
+      },
+      youtubeFetchOptions('youtube-token-request')
+    );
+  } catch (error) {
+    if (error instanceof UpstreamFetchError) {
+      throw new YouTubeRequestError(
+        `YouTube token request failed: ${error.message}`,
+        error.reason === 'timeout' ? 504 : 502,
+        502,
+        error.reason === 'timeout' ? 'youtube-token-timeout' : 'youtube-token-network-error'
+      );
+    }
+
+    throw error;
+  }
+
+  const rawBody = await response.text();
+  logEvent('provider.request.finish', {
+    provider: YOUTUBE_PROVIDER,
+    operation: 'token',
+    grantType,
+    statusCode: response.status
+  });
+
+  if (!response.ok) {
+    const parsedError = parseYouTubeTokenError(rawBody);
+    throw new YouTubeRequestError(
+      `YouTube token request failed (${response.status}): ${toPublicErrorMessage(
+        parsedError.message,
+        'youtube-token-request-failed'
+      )}`,
+      502,
+      response.status,
+      parsedError.reason
+    );
+  }
+
+  return YouTubeTokenExchangeResponseSchema.parse(parseYouTubeJson(rawBody));
+};
+
+const storeUserTokens = (tokenResponse: YouTubeTokenExchangeResponse): void => {
+  userTokenState.accessToken = tokenResponse.access_token;
+  userTokenState.expiresAtMs = Date.now() + tokenResponse.expires_in * 1000;
+
+  if (tokenResponse.scope !== undefined) {
+    userTokenState.scopes = parseScopes(tokenResponse.scope);
+  }
+
+  if (tokenResponse.refresh_token) {
+    userTokenState.refreshToken = tokenResponse.refresh_token;
+  }
 };
 
 const parseDurationSeconds = (duration: string): number => {
@@ -437,6 +762,150 @@ const fetchMostPopularVideos = async (maxResults: number): Promise<YouTubeVideoI
   );
 
   return payload.items;
+};
+
+export const createYouTubeAuthorizationUrl = (): YouTubeAuthUrlResponse => {
+  if (env.simulator.enabled) {
+    const state = 'simulator-state';
+    const redirectUri = env.youtube.redirectUri ?? 'http://127.0.0.1:8787/auth/youtube/callback';
+    const scopes = parseScopes(SIMULATOR_SCOPE);
+    const query = new URLSearchParams({
+      response_type: 'code',
+      client_id: env.youtube.clientId ?? 'simulator-client-id',
+      redirect_uri: redirectUri,
+      scope: scopes.join(' '),
+      state,
+      access_type: 'offline',
+      include_granted_scopes: 'true',
+      prompt: 'consent'
+    });
+
+    logEvent('provider.youtube.auth-url.generated.simulator', {
+      provider: YOUTUBE_PROVIDER,
+      stateRef: toPrivacySafeId(state, 'youtube-state'),
+      scopesCount: scopes.length
+    });
+
+    return YouTubeAuthUrlResponseSchema.parse({
+      authUrl: `${YOUTUBE_OAUTH_AUTHORIZE_ENDPOINT}?${query.toString()}`,
+      state,
+      redirectUri,
+      scopes,
+      generatedAt: new Date().toISOString()
+    });
+  }
+
+  const config = getYouTubeOAuthConfig();
+  cleanupExpiredPendingAuthorizations();
+
+  const state = createOAuthState();
+  const pendingAuthorization: PendingAuthorization = {
+    createdAtMs: Date.now()
+  };
+
+  const query = new URLSearchParams({
+    response_type: 'code',
+    client_id: config.clientId,
+    redirect_uri: config.redirectUri,
+    scope: config.scopes.join(' '),
+    state,
+    access_type: 'offline',
+    include_granted_scopes: 'true',
+    prompt: 'consent'
+  });
+  if (config.usePkce) {
+    const codeVerifier = createPkceCodeVerifier();
+    pendingAuthorization.codeVerifier = codeVerifier;
+    query.set('code_challenge_method', 'S256');
+    query.set('code_challenge', createPkceCodeChallenge(codeVerifier));
+  }
+
+  pendingAuthorizations.set(state, pendingAuthorization);
+
+  logEvent('provider.youtube.auth-url.generated', {
+    provider: YOUTUBE_PROVIDER,
+    stateRef: toPrivacySafeId(state, 'youtube-state'),
+    scopesCount: config.scopes.length,
+    oauthClientType: config.clientType,
+    pkceEnabled: config.usePkce
+  });
+
+  return YouTubeAuthUrlResponseSchema.parse({
+    authUrl: `${YOUTUBE_OAUTH_AUTHORIZE_ENDPOINT}?${query.toString()}`,
+    state,
+    redirectUri: config.redirectUri,
+    scopes: config.scopes,
+    generatedAt: new Date().toISOString()
+  });
+};
+
+export const handleYouTubeCallback = async (
+  query: YouTubeAuthCallbackQuery
+): Promise<YouTubeAuthCallbackResponse> => {
+  if (env.simulator.enabled) {
+    ensureSimulatorUserTokens();
+    return YouTubeAuthCallbackResponseSchema.parse({
+      status: 'connected',
+      connectedAt: new Date().toISOString(),
+      expiresAt: tokenExpiryIso(userTokenState.expiresAtMs),
+      scopes: userTokenState.scopes
+    });
+  }
+
+  logEvent('provider.youtube.callback.received', {
+    provider: YOUTUBE_PROVIDER,
+    hasCode: Boolean(query.code),
+    hasState: Boolean(query.state),
+    hasError: Boolean(query.error)
+  });
+
+  if (query.error) {
+    throw new YouTubeAuthCallbackError(buildYouTubeAuthFailureMessage(query.error, query.error_description));
+  }
+
+  if (!query.code) {
+    throw new YouTubeAuthCallbackError('YouTube callback is missing an authorization code.');
+  }
+
+  if (!query.state) {
+    throw new YouTubeAuthStateError('YouTube callback is missing state.');
+  }
+
+  cleanupExpiredPendingAuthorizations();
+  const pending = pendingAuthorizations.get(query.state);
+  pendingAuthorizations.delete(query.state);
+  if (!pending) {
+    throw new YouTubeAuthStateError('YouTube callback state is invalid or expired. Generate a new auth URL.');
+  }
+
+  const config = getYouTubeOAuthConfig();
+  if (config.usePkce && !pending.codeVerifier) {
+    throw new YouTubeAuthStateError('YouTube callback state is missing PKCE verifier. Generate a new auth URL.');
+  }
+
+  const tokenRequestBody = new URLSearchParams({
+    grant_type: 'authorization_code',
+    code: query.code,
+    redirect_uri: config.redirectUri
+  });
+  if (pending.codeVerifier) {
+    tokenRequestBody.set('code_verifier', pending.codeVerifier);
+  }
+
+  const tokenResponse = await requestYouTubeToken(tokenRequestBody);
+
+  storeUserTokens(tokenResponse);
+  logEvent('provider.youtube.callback.connected', {
+    provider: YOUTUBE_PROVIDER,
+    scopesCount: userTokenState.scopes.length,
+    expiresAt: tokenExpiryIso(userTokenState.expiresAtMs)
+  });
+  return YouTubeAuthCallbackResponseSchema.parse({
+    status: 'connected',
+    connectedAt: new Date().toISOString(),
+    expiresAt: tokenExpiryIso(userTokenState.expiresAtMs),
+    scopes: userTokenState.scopes
+  });
 };
 
 export const fetchYouTubeContent = async (query: YouTubeContentQuery): Promise<YouTubeContentResponse> => {

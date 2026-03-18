@@ -43,8 +43,147 @@ private func makeHTTPResponse(
     )!
 }
 
+private func queryValue(named name: String, in url: URL) -> String? {
+    URLComponents(url: url, resolvingAgainstBaseURL: false)?
+        .queryItems?
+        .first(where: { $0.name == name })?
+        .value
+}
+
 @available(macOS 12.0, iOS 15.0, *)
 final class IOSBackendClientTests: XCTestCase {
+    func testFetchOAuthAuthorizationURLForSpotifyUsesExpectedEndpoint() async throws {
+        let session = MockBackendSession()
+        let baseURL = URL(string: "http://127.0.0.1:8787")!
+        session.responder = { request in
+            let payload = """
+            {
+              "authUrl":"https://accounts.spotify.com/authorize?state=spotify-state-123",
+              "state":"spotify-state-123",
+              "redirectUri":"commutecodex://oauth/callback/spotify",
+              "scopes":["user-read-email"],
+              "generatedAt":"2026-02-01T08:00:00.000Z"
+            }
+            """
+            return (
+                Data(payload.utf8),
+                makeHTTPResponse(url: request.url!)
+            )
+        }
+
+        let client = IOSBackendClient(
+            configuration: IOSBackendConfiguration(
+                baseURL: baseURL,
+                authToken: "test-token"
+            ),
+            session: session
+        )
+
+        let authURL = try await client.fetchOAuthAuthorizationURL(for: .spotify)
+
+        XCTAssertEqual(authURL.host, "accounts.spotify.com")
+        XCTAssertEqual(session.requests.first?.method, "GET")
+        XCTAssertEqual(session.requests.first?.url.path, "/spotify/auth/url")
+    }
+
+    func testFetchOAuthAuthorizationURLForYouTubeUsesExpectedEndpoint() async throws {
+        let session = MockBackendSession()
+        let baseURL = URL(string: "http://127.0.0.1:8787")!
+        session.responder = { request in
+            let payload = """
+            {
+              "authUrl":"https://accounts.google.com/o/oauth2/v2/auth?state=youtube-state-123",
+              "state":"youtube-state-123",
+              "redirectUri":"com.googleusercontent.apps.12345-abc:/oauth2redirect/google",
+              "scopes":["https://www.googleapis.com/auth/youtube.readonly"],
+              "generatedAt":"2026-02-01T08:00:00.000Z"
+            }
+            """
+            return (
+                Data(payload.utf8),
+                makeHTTPResponse(url: request.url!)
+            )
+        }
+
+        let client = IOSBackendClient(
+            configuration: IOSBackendConfiguration(
+                baseURL: baseURL,
+                authToken: "test-token"
+            ),
+            session: session
+        )
+
+        let authURL = try await client.fetchOAuthAuthorizationURL(for: .youtube)
+
+        XCTAssertEqual(authURL.host, "accounts.google.com")
+        XCTAssertEqual(session.requests.first?.method, "GET")
+        XCTAssertEqual(session.requests.first?.url.path, "/youtube/auth/url")
+    }
+
+    func testCompleteOAuthCallbackForSpotifyUsesExpectedEndpointAndQuery() async throws {
+        let session = MockBackendSession()
+        let baseURL = URL(string: "http://127.0.0.1:8787")!
+        session.responder = { request in
+            let payload = """
+            {"status":"connected","connectedAt":"2026-02-01T08:00:00.000Z","expiresAt":"2026-02-01T09:00:00.000Z","scopes":["user-read-email"]}
+            """
+            return (
+                Data(payload.utf8),
+                makeHTTPResponse(url: request.url!)
+            )
+        }
+
+        let client = IOSBackendClient(
+            configuration: IOSBackendConfiguration(
+                baseURL: baseURL,
+                authToken: "test-token"
+            ),
+            session: session
+        )
+
+        try await client.completeOAuthCallback(
+            IOSOAuthCallback(provider: .spotify, state: "spotify-state-123", code: "spotify-code-123", error: nil)
+        )
+
+        let request = try XCTUnwrap(session.requests.first)
+        XCTAssertEqual(request.method, "GET")
+        XCTAssertEqual(request.url.path, "/auth/spotify/callback")
+        XCTAssertEqual(queryValue(named: "state", in: request.url), "spotify-state-123")
+        XCTAssertEqual(queryValue(named: "code", in: request.url), "spotify-code-123")
+    }
+
+    func testCompleteOAuthCallbackForYouTubeForwardsOAuthError() async throws {
+        let session = MockBackendSession()
+        let baseURL = URL(string: "http://127.0.0.1:8787")!
+        session.responder = { request in
+            let payload = """
+            {"status":"connected","connectedAt":"2026-02-01T08:00:00.000Z","expiresAt":"2026-02-01T09:00:00.000Z","scopes":[]}
+            """
+            return (
+                Data(payload.utf8),
+                makeHTTPResponse(url: request.url!)
+            )
+        }
+
+        let client = IOSBackendClient(
+            configuration: IOSBackendConfiguration(
+                baseURL: baseURL,
+                authToken: "test-token"
+            ),
+            session: session
+        )
+
+        try await client.completeOAuthCallback(
+            IOSOAuthCallback(provider: .youtube, state: "youtube-state-456", code: nil, error: "access_denied")
+        )
+
+        let request = try XCTUnwrap(session.requests.first)
+        XCTAssertEqual(request.method, "GET")
+        XCTAssertEqual(request.url.path, "/auth/youtube/callback")
+        XCTAssertEqual(queryValue(named: "state", in: request.url), "youtube-state-456")
+        XCTAssertEqual(queryValue(named: "error", in: request.url), "access_denied")
+    }
+
     func testFetchHealthIncludesBearerAuthAndDecodesPayload() async throws {
         let session = MockBackendSession()
         let baseURL = URL(string: "http://127.0.0.1:8787")!

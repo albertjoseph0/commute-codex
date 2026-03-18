@@ -1,0 +1,23 @@
+appId: ios.CommuteCodexIOSAppHost
+---
+- launchApp:
+    clearState: true
+    arguments:
+      COMMUTE_CODEX_MAESTRO_OAUTH_MOCK: true
+- assertVisible: "Welcome to Commute Codex"
+- tapOn: "Get Started"
+- assertVisible: "Link your account"
+- tapOn: "Connect YouTube"
+- assertVisible: "Linked"
+- tapOn: "Link title"
+- inputText: "Maestro commute sample"
+- tapOn: "https://example.com/audio"
+- inputText: "https://example.com/commute"
+- hideKeyboard
+- tapOn: "Capture Link"
+- assertVisible: "Start commute"
+- tapOn: "Commute name"
+- inputText: "Morning commute"
+- hideKeyboard
+- tapOn: "Start"
+- assertVisible: "Now Playing"
