@@ -28,6 +28,8 @@ const SPOTIFY_API_BASE_URL = 'https://api.spotify.com/v1';
 const SPOTIFY_PROVIDER = 'spotify';
 const AUTH_STATE_TTL_MS = 10 * 60 * 1000;
 const ACCESS_TOKEN_REFRESH_LEEWAY_MS = 45 * 1000;
+const SIMULATOR_REFRESH_TOKEN = 'simulator-refresh-token';
+const SIMULATOR_SCOPE = 'user-modify-playback-state user-read-playback-state';
 
 type SpotifyConfig = {
   clientId: string;
@@ -94,6 +96,58 @@ const pendingAuthorizations = new Map<string, PendingAuthorization>();
 const userTokenState: StoredUserTokenState = {
   refreshToken: env.spotify.refreshToken,
   scopes: []
+};
+
+const simulatorSpotifyItems = [
+  {
+    id: 'spotify:sim-track-001',
+    provider: 'spotify',
+    kind: 'audio',
+    externalId: 'sim-track-001',
+    title: 'Simulator Morning Focus',
+    durationSeconds: 205,
+    artist: 'Commute Codex Simulator',
+    album: 'Simulator Commute Set',
+    canonicalUrl: 'https://open.spotify.com/track/sim-track-001',
+    publishedAt: '2026-02-01T08:00:00.000Z',
+    tags: [],
+    explicit: false
+  },
+  {
+    id: 'spotify:sim-track-002',
+    provider: 'spotify',
+    kind: 'audio',
+    externalId: 'sim-track-002',
+    title: 'Simulator Drive Pulse',
+    durationSeconds: 188,
+    artist: 'Commute Codex Simulator',
+    album: 'Simulator Commute Set',
+    canonicalUrl: 'https://open.spotify.com/track/sim-track-002',
+    publishedAt: '2026-02-01T07:50:00.000Z',
+    tags: [],
+    explicit: false
+  },
+  {
+    id: 'spotify:sim-track-003',
+    provider: 'spotify',
+    kind: 'audio',
+    externalId: 'sim-track-003',
+    title: 'Simulator Traffic Calm',
+    durationSeconds: 224,
+    artist: 'Commute Codex Simulator',
+    album: 'Simulator Commute Set',
+    canonicalUrl: 'https://open.spotify.com/track/sim-track-003',
+    publishedAt: '2026-02-01T07:40:00.000Z',
+    tags: [],
+    explicit: false
+  }
+] as const;
+
+const ensureSimulatorUserTokens = () => {
+  userTokenState.refreshToken = SIMULATOR_REFRESH_TOKEN;
+  userTokenState.accessToken = `simulator-access-${Math.random().toString(36).slice(2, 14)}`;
+  userTokenState.expiresAtMs = Date.now() + 60 * 60 * 1000;
+  userTokenState.scopes = parseScopes(SIMULATOR_SCOPE);
 };
 
 const getSpotifyConfig = (): SpotifyConfig => {
@@ -354,6 +408,35 @@ const ensureValidUserAccessToken = async (): Promise<string> => {
 };
 
 export const createSpotifyAuthorizationUrl = (): SpotifyAuthUrlResponse => {
+  if (env.simulator.enabled) {
+    const state = 'simulator-state';
+    const redirectUri = env.spotify.redirectUri ?? 'http://127.0.0.1:8787/auth/spotify/callback';
+    const query = new URLSearchParams({
+      response_type: 'code',
+      client_id: env.spotify.clientId ?? 'simulator-client-id',
+      redirect_uri: redirectUri,
+      state,
+      code_challenge_method: 'S256',
+      code_challenge: 'simulator-code-challenge',
+      scope: SIMULATOR_SCOPE
+    });
+
+    logEvent('provider.spotify.auth-url.generated.simulator', {
+      provider: SPOTIFY_PROVIDER,
+      stateRef: toPrivacySafeId(state, 'spotify-state'),
+      scopesCount: parseScopes(SIMULATOR_SCOPE).length
+    });
+
+    return SpotifyAuthUrlResponseSchema.parse({
+      authUrl: `${SPOTIFY_AUTHORIZE_ENDPOINT}?${query.toString()}`,
+      state,
+      redirectUri,
+      codeChallengeMethod: 'S256',
+      scopes: parseScopes(SIMULATOR_SCOPE),
+      generatedAt: new Date().toISOString()
+    });
+  }
+
   const config = getSpotifyConfig();
   cleanupExpiredPendingAuthorizations();
 
@@ -394,6 +477,16 @@ export const createSpotifyAuthorizationUrl = (): SpotifyAuthUrlResponse => {
 export const handleSpotifyCallback = async (
   query: SpotifyAuthCallbackQuery
 ): Promise<SpotifyAuthCallbackResponse> => {
+  if (env.simulator.enabled) {
+    ensureSimulatorUserTokens();
+    return SpotifyAuthCallbackResponseSchema.parse({
+      status: 'connected',
+      connectedAt: new Date().toISOString(),
+      expiresAt: tokenExpiryIso(userTokenState.expiresAtMs),
+      scopes: userTokenState.scopes
+    });
+  }
+
   logEvent('provider.spotify.callback.received', {
     provider: SPOTIFY_PROVIDER,
     hasCode: Boolean(query.code),
@@ -446,6 +539,19 @@ export const handleSpotifyCallback = async (
 };
 
 export const verifySpotifyClientCredentials = async (): Promise<SpotifyClientCredentialsResponse> => {
+  if (env.simulator.enabled) {
+    logEvent('provider.spotify.client-credentials.verify.simulator', {
+      provider: SPOTIFY_PROVIDER
+    });
+    return SpotifyClientCredentialsResponseSchema.parse({
+      status: 'ok',
+      tokenType: 'Bearer',
+      expiresIn: 3600,
+      scope: SIMULATOR_SCOPE,
+      checkedAt: new Date().toISOString()
+    });
+  }
+
   logEvent('provider.spotify.client-credentials.verify.start', {
     provider: SPOTIFY_PROVIDER
   });
@@ -471,6 +577,16 @@ export const verifySpotifyClientCredentials = async (): Promise<SpotifyClientCre
 };
 
 export const refreshSpotifyUserAccessToken = async (): Promise<SpotifyTokenRefreshResponse> => {
+  if (env.simulator.enabled) {
+    ensureSimulatorUserTokens();
+    return SpotifyTokenRefreshResponseSchema.parse({
+      status: 'refreshed',
+      refreshedAt: new Date().toISOString(),
+      expiresAt: tokenExpiryIso(userTokenState.expiresAtMs),
+      scopes: userTokenState.scopes
+    });
+  }
+
   getSpotifyConfig();
 
   if (!userTokenState.refreshToken) {
@@ -651,6 +767,22 @@ export type SpotifyQueueAudioItemsResult =
 
 export const fetchSpotifyQueueAudioItems = async (maxItems: number): Promise<SpotifyQueueAudioItemsResult> => {
   const normalizedMaxItems = Math.max(1, Math.min(25, Math.floor(maxItems)));
+
+  if (env.simulator.enabled) {
+    const items = simulatorSpotifyItems
+      .map((item) => SpotifyAudioContentItemSchema.parse(item))
+      .slice(0, normalizedMaxItems);
+    logEvent('provider.spotify.queue.fetch.simulator', {
+      provider: SPOTIFY_PROVIDER,
+      maxItems: normalizedMaxItems,
+      itemCount: items.length
+    });
+    return {
+      status: 'included',
+      items
+    };
+  }
+
   logEvent('provider.spotify.queue.fetch.start', {
     provider: SPOTIFY_PROVIDER,
     maxItems: normalizedMaxItems
@@ -758,6 +890,19 @@ const playbackCommandConfig: Record<SpotifyPlaybackAction, { method: 'PUT' | 'PO
 export const executeSpotifyPlaybackAction = async (
   action: SpotifyPlaybackAction
 ): Promise<SpotifyPlaybackResponse> => {
+  if (env.simulator.enabled) {
+    ensureSimulatorUserTokens();
+    logEvent('provider.spotify.playback.simulator', {
+      provider: SPOTIFY_PROVIDER,
+      action
+    });
+    return SpotifyPlaybackResponseSchema.parse({
+      status: 'ok',
+      action,
+      executedAt: new Date().toISOString()
+    });
+  }
+
   const accessToken = await ensureValidUserAccessToken();
   const command = playbackCommandConfig[action];
   logEvent('provider.spotify.playback.start', {

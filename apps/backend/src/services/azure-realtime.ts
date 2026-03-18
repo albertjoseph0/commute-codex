@@ -39,6 +39,7 @@ export class AzureRealtimeRequestError extends Error {
 
 const OPENAI_V1_PATH = '/openai/v1';
 const AZURE_REALTIME_PROVIDER = 'azure-openai';
+const SIMULATOR_REALTIME_MODEL = 'gpt-realtime-1.5-sim';
 
 const getAzureRealtimeConfig = (): AzureRealtimeConfig => {
   const { endpoint, apiKey, realtimeModel } = env.azureOpenAi;
@@ -118,6 +119,34 @@ const extractClientSecret = (payload: unknown): z.infer<typeof ClientSecretValue
 export const createRealtimeClientSecret = async (
   request: RealtimeClientSecretRequest
 ): Promise<RealtimeClientSecretResponse> => {
+  if (env.simulator.enabled) {
+    const issuedAt = new Date().toISOString();
+    const expiresAt = Math.floor(Date.now() / 1000) + 900;
+    const simulatorSecret = `sim_${Math.random().toString(36).slice(2, 18)}_${expiresAt}`;
+
+    logEvent('provider.azure-realtime.simulator.client-secret.issued', {
+      provider: AZURE_REALTIME_PROVIDER,
+      model: SIMULATOR_REALTIME_MODEL,
+      expiresAt
+    });
+
+    return RealtimeClientSecretResponseSchema.parse({
+      provider: 'azure-openai',
+      endpoint: 'https://simulator.azure.local/openai/v1',
+      model: SIMULATOR_REALTIME_MODEL,
+      issuedAt,
+      session: {
+        transport: request.transport,
+        modalities: request.modalities,
+        voice: request.voice
+      },
+      clientSecret: {
+        value: simulatorSecret,
+        expiresAt
+      }
+    });
+  }
+
   const config = getAzureRealtimeConfig();
   const openAiV1BaseUrl = normalizeV1BaseUrl(config.endpoint);
   const upstreamPayload = AzureRealtimeClientSecretRequestSchema.parse({

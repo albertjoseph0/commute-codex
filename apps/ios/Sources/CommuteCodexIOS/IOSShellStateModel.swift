@@ -95,6 +95,35 @@ public final class IOSShellStateModel: ObservableObject {
         return true
     }
 
+    @available(macOS 12.0, iOS 15.0, *)
+    @discardableResult
+    public func startCommuteUsingBackend(
+        named commuteName: String,
+        userId: String,
+        youtubeQuery: String,
+        backendClient: IOSBackendClient
+    ) async throws -> Bool {
+        guard startCommute(named: commuteName) else {
+            return false
+        }
+
+        let queue = try await backendClient.buildTodayQueue(
+            request: IOSTodayQueueBuildRequest(
+                userId: userId,
+                spotifyMaxItems: 3,
+                youtube: IOSYouTubeQuery(
+                    q: normalizedValue(youtubeQuery),
+                    maxResults: 3
+                ),
+                articleNarrationItems: []
+            )
+        )
+        if let firstTitle = queue.queue.first?.title {
+            nowPlayingTitle = firstTitle
+        }
+        return true
+    }
+
     @discardableResult
     public func updateNowPlaying(title: String) -> Bool {
         guard currentFlow == .nowPlaying, let normalizedTitle = normalizedValue(title) else {

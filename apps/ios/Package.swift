@@ -10,11 +10,19 @@ let package = Package(
         .library(
             name: "CommuteCodexIOS",
             targets: ["CommuteCodexIOS"]
+        ),
+        .executable(
+            name: "CommuteCodexIOSAppHost",
+            targets: ["CommuteCodexIOSAppHost"]
         )
     ],
     targets: [
         .target(
             name: "CommuteCodexIOS"
+        ),
+        .executableTarget(
+            name: "CommuteCodexIOSAppHost",
+            dependencies: ["CommuteCodexIOS"]
         ),
         .testTarget(
             name: "CommuteCodexIOSTests",

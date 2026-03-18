@@ -20,6 +20,7 @@
     "check:controls-smoke": "bash ./scripts/check-controls-smoke.sh",
     "check:e2e-staged": "bash ./scripts/check-staged-e2e.sh",
     "check:e2e-staged:strict": "E2E_SPOTIFY_BLOCKER_MODE=blocked bash ./scripts/check-staged-e2e.sh",
+    "check:simulator-e2e": "bash ./scripts/check-simulator-e2e.sh",
     "foundation-gate": "npm run check:contracts && npm run check:backend-health && npm run check:ios-simulator"
   }
 }

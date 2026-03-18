@@ -13,6 +13,40 @@ import { UpstreamFetchError, fetchWithTimeoutAndRetry } from '../upstream-fetch'
 const YOUTUBE_API_BASE_URL = 'https://www.googleapis.com/youtube/v3';
 const YOUTUBE_WATCH_BASE_URL = 'https://www.youtube.com/watch';
 const YOUTUBE_PROVIDER = 'youtube';
+const YOUTUBE_SIMULATOR_SOURCE = 'search';
+
+const simulatorYouTubeItems = [
+  {
+    id: 'youtube:sim-commute-brief',
+    provider: 'youtube',
+    kind: 'video',
+    externalId: 'sim-commute-brief',
+    title: 'Simulator Commute Briefing',
+    description: 'Deterministic simulator fixture for commute briefing.',
+    canonicalUrl: 'https://www.youtube.com/watch?v=sim-commute-brief',
+    videoUrl: 'https://www.youtube.com/watch?v=sim-commute-brief',
+    durationSeconds: 320,
+    channelName: 'Commute Codex Simulator',
+    publishedAt: '2026-02-01T08:00:00.000Z',
+    tags: ['simulator', 'commute'],
+    hasTranscript: false
+  },
+  {
+    id: 'youtube:sim-traffic-update',
+    provider: 'youtube',
+    kind: 'video',
+    externalId: 'sim-traffic-update',
+    title: 'Simulator Traffic Update',
+    description: 'Deterministic simulator fixture for traffic update.',
+    canonicalUrl: 'https://www.youtube.com/watch?v=sim-traffic-update',
+    videoUrl: 'https://www.youtube.com/watch?v=sim-traffic-update',
+    durationSeconds: 280,
+    channelName: 'Commute Codex Simulator',
+    publishedAt: '2026-02-01T07:45:00.000Z',
+    tags: ['simulator', 'traffic'],
+    hasTranscript: false
+  }
+] as const;
 
 type YouTubeConfig = {
   apiKey: string;
@@ -409,6 +443,28 @@ export const fetchYouTubeContent = async (query: YouTubeContentQuery): Promise<Y
   const normalizedQuery = query.q?.trim();
   const source = normalizedQuery ? 'search' : 'most-popular';
   const maxResults = query.maxResults;
+
+  if (env.simulator.enabled) {
+    const items = simulatorYouTubeItems
+      .map((item) => YouTubeVideoContentItemSchema.parse(item))
+      .slice(0, maxResults);
+
+    logEvent('provider.youtube.content.fetch.simulator', {
+      provider: YOUTUBE_PROVIDER,
+      source: YOUTUBE_SIMULATOR_SOURCE,
+      itemCount: items.length,
+      hasQuery: Boolean(normalizedQuery),
+      maxResults
+    });
+
+    return YouTubeContentResponseSchema.parse({
+      provider: 'youtube',
+      source: YOUTUBE_SIMULATOR_SOURCE,
+      query: normalizedQuery,
+      fetchedAt: new Date().toISOString(),
+      items
+    });
+  }
 
   logEvent('provider.youtube.content.fetch.start', {
     provider: YOUTUBE_PROVIDER,

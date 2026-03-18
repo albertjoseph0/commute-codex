@@ -41,6 +41,7 @@ const defaultYouTubeScopes = ['https://www.googleapis.com/auth/youtube.readonly'
 
 const EnvSchema = z.object({
   APP_ENV: z.string().default('development'),
+  SIMULATOR_MODE: z.coerce.boolean().default(false),
   BACKEND_HOST: z.string().default('127.0.0.1'),
   BACKEND_PORT: z.coerce.number().int().min(1).max(65535).default(8787),
   BACKEND_AUTH_TOKEN: OptionalEnvStringSchema,
@@ -75,6 +76,9 @@ const parsed = EnvSchema.parse(process.env);
 
 export const env = {
   appEnv: parsed.APP_ENV,
+  simulator: {
+    enabled: parsed.SIMULATOR_MODE
+  },
   backendHost: parsed.BACKEND_HOST,
   backendPort: parsed.BACKEND_PORT,
   auth: {
