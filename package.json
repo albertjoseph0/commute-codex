@@ -1,0 +1,25 @@
+{
+  "name": "commute-codex",
+  "private": true,
+  "workspaces": [
+    "apps/backend",
+    "packages/contracts"
+  ],
+  "scripts": {
+    "dev:backend": "npm run dev --workspace @commute/backend",
+    "build": "npm run build --workspace @commute/contracts && npm run build --workspace @commute/backend",
+    "check:contracts": "npm run build --workspace @commute/contracts",
+    "check:backend-health": "bash ./scripts/check-backend-health.sh",
+    "check:realtime-smoke": "bash ./scripts/check-realtime-smoke.sh",
+    "check:spotify-smoke": "bash ./scripts/check-spotify-smoke.sh",
+    "check:spotify-smoke:strict": "SPOTIFY_SMOKE_MODE=strict bash ./scripts/check-spotify-smoke.sh",
+    "check:youtube-smoke": "bash ./scripts/check-youtube-smoke.sh",
+    "check:ios-simulator": "bash ./scripts/check-ios-simulator.sh",
+    "check:article-tts-smoke": "bash ./scripts/check-article-tts-smoke.sh",
+    "check:curation-smoke": "bash ./scripts/check-curation-smoke.sh",
+    "check:controls-smoke": "bash ./scripts/check-controls-smoke.sh",
+    "check:e2e-staged": "bash ./scripts/check-staged-e2e.sh",
+    "check:e2e-staged:strict": "E2E_SPOTIFY_BLOCKER_MODE=blocked bash ./scripts/check-staged-e2e.sh",
+    "foundation-gate": "npm run check:contracts && npm run check:backend-health && npm run check:ios-simulator"
+  }
+}

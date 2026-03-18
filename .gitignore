@@ -1,0 +1,9 @@
+.env
+node_modules/
+**/node_modules/
+**/dist/
+.build/
+**/.build/
+.swiftpm/
+**/.swiftpm/
+.DS_Store
